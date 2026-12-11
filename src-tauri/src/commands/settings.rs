@@ -117,7 +117,7 @@ pub fn update_settings(
             })?;
             if goals
                 .values()
-                .any(|goal| goal.as_i64().map_or(true, |amount| amount < 0))
+                .any(|goal| goal.as_i64().is_none_or(|amount| amount < 0))
             {
                 return Err("Los objetivos económicos deben ser importes positivos".into());
             }

@@ -9,6 +9,11 @@ y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+- Añade paridad de inventario y ventas en el Worker de Cloudflare / D1 (`create_sale` RPC, `POST /api/v1/operator/sales` con idempotencia en migración `0004_operator_idempotency.sql`, almacenes, ubicaciones, proveedores, movimientos y estadísticas reales en dashboard).
+- Corrige la inicialización en PostgreSQL (`users` antes que `employees`), añade `rectifies_invoice_id` a `invoices`, corrige `reopenInvoicedBudget` para registrar la `anulacion` VERI*FACTU con el perfil fiscal activo y evita la doble serialización JSON al reejecutar `POST /api/v1/operator/sales` por `Idempotency-Key`.
+- Mejora la resiliencia de Inventario (`Promise.allSettled` con alertas explícitas y eliminación de cabeceras duplicadas), la navegación de rutas anidadas y submenú `Ventas`, el comportamiento local guiado de Presupuestos, la validación inline en `ProductEditor`, el ajuste de barras en `RichDescriptionEditor` y la apertura adaptativa al viewport en `Select`.
+- Añade scripts reproducibles `npm run test:central-e2e` y `npm run test:d1-e2e`, resuelve avisos de `cargo clippy` y estabiliza fechas futuras en tests de Trabajo.
+
 - La ruta `/proyectos` deja de redirigir automáticamente al detalle cuando solo existe un proyecto y muestra siempre la cartera completa.
 
 - La ficha de proyecto muestra siempre «Ver proyectos» para regresar a la cartera, incluso cuando la empresa solo tiene un proyecto.

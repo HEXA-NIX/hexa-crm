@@ -113,8 +113,20 @@
     },
   };
 
+  function resolveSectionKey(path: string): string {
+    if (titles[path]) return path;
+    const prefix = Object.keys(titles).find((key) => key !== "/" && path.startsWith(`${key}/`));
+    return prefix ?? "/";
+  }
+
   function metaFor(path: string) {
-    return titles[path] ?? { title: PRODUCT_DISPLAY_NAME, subtitle: "" };
+    return titles[resolveSectionKey(path)] ?? { title: PRODUCT_DISPLAY_NAME, subtitle: "" };
+  }
+
+  function sectionNumberFor(path: string): string {
+    const key = resolveSectionKey(path);
+    const index = Object.keys(titles).indexOf(key);
+    return String(index >= 0 ? index + 1 : 1).padStart(2, "0");
   }
 
   const canEnter = $derived(
@@ -407,7 +419,7 @@
             <span aria-hidden="true">☰</span>
           </button>
           <div class="app-header-number hidden sm:grid" aria-hidden="true">
-            <span>{String(Object.keys(titles).indexOf($page.url.pathname) + 1).padStart(2, "0")}</span>
+            <span>{sectionNumberFor($page.url.pathname)}</span>
           </div>
           <div class="min-w-0 border-l border-[var(--color-border)] pl-3 sm:pl-4">
             <p class="app-header-index hidden sm:flex"><span>Espacio de trabajo</span><i></i></p>

@@ -23,12 +23,12 @@ function ensureDbInitialized(): Promise<void> {
 }
 
 export const POST: RequestHandler = async ({ request }) => {
-  // Asegurar que la DB esté lista
-  if (!dbInitialized) {
-    await ensureDbInitialized();
-  }
-
   try {
+    // Asegurar que la DB esté lista dentro del try para devolver error JSON legible si falla la conexión.
+    if (!dbInitialized) {
+      await ensureDbInitialized();
+    }
+
     const { cmd, args } = await request.json();
     const authHeader = request.headers.get("Authorization");
     let token: string | null = null;
@@ -225,6 +225,7 @@ export const POST: RequestHandler = async ({ request }) => {
       case "upsert_budget": result = await postgresApi.upsert_budget(args?.input, token); break;
       case "update_budget_status": result = await postgresApi.update_budget_status(Number(args?.id), args?.status, token); break;
       case "convert_budget_to_invoice": result = await postgresApi.convert_budget_to_invoice(Number(args?.id), token); break;
+      case "reopen_invoiced_budget": result = await postgresApi.reopen_invoiced_budget(Number(args?.id), token); break;
       case "delete_budget": result = await postgresApi.delete_budget(Number(args?.id), token); break;
       case "list_invoice_payments": result = await postgresApi.list_invoice_payments(Number(args?.invoice_id), token); break;
       case "add_invoice_payment": result = await postgresApi.add_invoice_payment(args?.input, token); break;
@@ -368,12 +369,13 @@ export const POST: RequestHandler = async ({ request }) => {
     console.error(`Error en rpc endpoint [POST]:`, error);
     const code = error?.code || error?.errors?.[0]?.code;
     let message = error?.message || String(error) || "Error interno del servidor";
-    if (code === "ECONNREFUSED" || /ECONNREFUSED/i.test(message)) {
+    const isConnectionError = code === "ECONNREFUSED" || /ECONNREFUSED/i.test(message);
+    if (isConnectionError) {
       message =
-        "No hay conexión a PostgreSQL. Arranca el contenedor `nix-c-postgres` o revisa DATABASE_URL en .env (puerto 5432).";
+        "No hay conexión a PostgreSQL. Arranca el contenedor `nix-c-postgres`, revisa DATABASE_URL en .env o inicia en modo local con VITE_CRM_MODE=local.";
     } else if (!message || message === "Error" || message.includes("AggregateError")) {
       message = `Error de base de datos${code ? ` (${code})` : ""}. Revisa el servidor y DATABASE_URL.`;
     }
-    return json({ error: message }, { status: 500 });
+    return json({ error: message }, { status: isConnectionError ? 503 : 500 });
   }
 };

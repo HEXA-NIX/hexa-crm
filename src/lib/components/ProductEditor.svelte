@@ -34,6 +34,7 @@
 
   let loading = $state(true);
   let saving = $state(false);
+  let formError = $state("");
   let notFound = $state(false);
   let product = $state<Product | null>(null);
   let suppliers = $state<Supplier[]>([]);
@@ -232,18 +233,22 @@
   }
 
   async function saveProduct() {
+    formError = "";
     const cost = parseEurosInput(form.cost);
     const price = parseEurosInput(form.price);
     if (cost === null || price === null) {
-      showToast("Precio o coste no válidos", "err");
+      formError = "Introduce un PVP y un coste válidos en euros (p. ej. 0.00).";
+      showToast(formError, "err");
       return;
     }
     if (!form.sku.trim()) {
-      showToast("El SKU es obligatorio", "err");
+      formError = "El SKU es obligatorio.";
+      showToast(formError, "err");
       return;
     }
     if (!form.name.trim()) {
-      showToast("El nombre del producto es obligatorio", "err");
+      formError = "El nombre del producto es obligatorio.";
+      showToast(formError, "err");
       return;
     }
 
@@ -280,7 +285,8 @@
       showToast(product ? "Producto actualizado correctamente" : "Producto creado correctamente");
       goto("/inventario");
     } catch (e: any) {
-      showToast(e?.message || "Error al guardar el producto", "err");
+      formError = e?.message || "Error al guardar el producto";
+      showToast(formError, "err");
     } finally {
       saving = false;
     }
@@ -308,6 +314,18 @@
 
   const pubInfo = $derived(publicationBadge(form.publication_status, form.sales_policy));
   const supInfo = $derived(supplyBadge(form.supply_status));
+  const publicationWarning = $derived.by(() => {
+    if (form.publication_status !== "published") return "";
+    if (form.sales_policy === "not_sellable") return "⚠️ No se puede publicar un producto con política 'No vendible'.";
+    if (["ordered", "in_transit", "negotiating", "quality_hold"].includes(form.supply_status)) {
+      const label = form.supply_status === "ordered" ? "Pedido confirmado" : form.supply_status === "in_transit" ? "En tránsito" : form.supply_status === "negotiating" ? "En negociación" : "Cuarentena";
+      return `⚠️ No se puede publicar un producto en estado de abastecimiento '${label}'.`;
+    }
+    if (form.sales_policy === "own_stock" && (Number(form.stock) || 0) <= 0) return "⚠️ Publicar con stock propio requiere existencias > 0.";
+    if (form.sales_policy === "dropship" && (form.supplier_source_status !== "approved" || !form.supplier_last_verified_at)) return "⚠️ Dropshipping publicado requiere proveedor aprobado y verificado.";
+    if ((form.sales_policy === "preorder" || form.sales_policy === "make_to_order") && !form.availability_eta) return "⚠️ Preventa/bajo pedido publicado requiere fecha ETA.";
+    return "";
+  });
 </script>
 
 {#if loading}
@@ -326,7 +344,7 @@
     </EmptyState>
   </div>
 {:else}
-  <div class="mx-auto max-w-6xl px-4 py-6">
+  <div class="mx-auto max-w-6xl px-4 pt-6 pb-20">
     <!-- Header Fijo de Página -->
     <div class="mb-6 flex flex-wrap items-center justify-between gap-4 border-b border-[var(--color-border-soft)] pb-4">
       <div class="flex items-center gap-3">
@@ -455,22 +473,18 @@
         </div>
 
         <!-- Invariant Alerts -->
-        {#if form.publication_status === "published"}
-          <div class="mt-4 rounded-xl border border-rose-400/30 bg-rose-500/10 p-3.5 text-xs text-rose-200">
-            {#if form.sales_policy === "not_sellable"}
-              <p>⚠️ No se puede publicar un producto con política 'No vendible'.</p>
-            {:else if ["ordered", "in_transit", "negotiating", "quality_hold"].includes(form.supply_status)}
-              <p>⚠️ No se puede publicar un producto en estado de abastecimiento '{form.supply_status === "ordered" ? "Pedido confirmado" : form.supply_status === "in_transit" ? "En tránsito" : form.supply_status === "negotiating" ? "En negociación" : "Cuarentena"}'.</p>
-            {:else if form.sales_policy === "own_stock" && (Number(form.stock) || 0) <= 0}
-              <p>⚠️ Publicar con stock propio requiere existencias > 0.</p>
-            {:else if form.sales_policy === "dropship" && (form.supplier_source_status !== "approved" || !form.supplier_last_verified_at)}
-              <p>⚠️ Dropshipping publicado requiere proveedor aprobado y verificado.</p>
-            {:else if (form.sales_policy === "preorder" || form.sales_policy === "make_to_order") && !form.availability_eta}
-              <p>⚠️ Preventa/bajo pedido publicado requiere fecha ETA.</p>
-            {/if}
+        {#if publicationWarning}
+          <div role="alert" class="mt-4 rounded-xl border border-rose-400/30 bg-rose-500/10 p-3.5 text-xs text-rose-200">
+            <p>{publicationWarning}</p>
           </div>
         {/if}
       </Card>
+
+      {#if formError}
+        <div role="alert" class="rounded-xl border border-rose-400/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
+          {formError}
+        </div>
+      {/if}
 
       <!-- Bottom Action Bar -->
       <div class="flex items-center justify-end gap-3 border-t border-[var(--color-border-soft)] pt-4">
