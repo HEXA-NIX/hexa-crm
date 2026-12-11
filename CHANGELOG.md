@@ -11,6 +11,15 @@ y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ---
 
+## [0.4.1] — 2026-12-11
+
+### Fixed
+
+- Corrige el despliegue estático en Cloudflare Workers (`svelte.config.js` pasa a generar `build/index.html` como fallback SPA para `not_found_handling: "single-page-application"` y `workers/cloudflare/wrangler.jsonc` enlaza `"binding": "ASSETS"` con guarda explícita cuando `env.ASSETS` no está definido), eliminando el error `HTTP 500` en `/` (`Cannot read properties of undefined (reading 'fetch')`).
+- Amplía `scripts/verify-d1-e2e.mjs` (`npm run test:d1-e2e`) para comprobar explícitamente `GET /`, `/login` y `/inventario` con HTML `200`.
+
+---
+
 ## [0.4.0] — 2026-12-11
 
 Release mayor que consolida **Proyectos** (cartera multiempresa, subtareas, documentación, solicitudes, sprints híbridos, economía, hitos y portal de cliente), **Facturación emitida y recibida**, **Presupuestos PDF**, **Gastos/WhatsApp OCR**, **Google Drive**, **Personal/nóminas**, **Financiación**, preparación local VERI\*FACTU e integración con **Orca**.
@@ -224,7 +233,8 @@ Primera release pública (tag `v0.1.0`).
 
 ---
 
-[Unreleased]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.3.1...v0.3.2

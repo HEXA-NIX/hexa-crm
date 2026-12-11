@@ -1867,7 +1867,8 @@ export default {
       }
       if (url.pathname === "/api/rpc" && request.method === "POST") return await rpc(request, env);
       if (url.pathname.startsWith("/api/")) return error("Ruta API no encontrada", 404);
-      return env.ASSETS.fetch(request);
+      if (env.ASSETS) return env.ASSETS.fetch(request);
+      return error("Activos estáticos no configurados", 503);
     } catch (cause) {
       if (cause instanceof HttpError) {
         return error(cause.message, cause.status, cause.code ? { code: cause.code } : undefined);
