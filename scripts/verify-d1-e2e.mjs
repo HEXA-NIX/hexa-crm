@@ -6,8 +6,8 @@ import { spawn, spawnSync } from "node:child_process";
 const PORT = Number(process.env.HEXA_QA_D1_PORT ?? 8791);
 const PERSIST_DIR = path.join(tmpdir(), `hexa-crm-d1-e2e-${process.pid}`);
 
-if (!existsSync("build/200.html")) {
-  console.error("Falta build/200.html. Ejecuta primero: npm run build:cloudflare");
+if (!existsSync("build/index.html")) {
+  console.error("Falta build/index.html. Ejecuta primero: npm run build:cloudflare");
   process.exit(2);
 }
 
@@ -82,6 +82,13 @@ try {
     await new Promise((r) => setTimeout(r, 500));
   }
   if (!healthy) throw new Error("Wrangler local worker no alcanzó /api/v1/health 200");
+
+  for (const spaRoute of ["/", "/login", "/inventario"]) {
+    const page = await req(spaRoute);
+    if (page.status !== 200 || !page.text.includes("<!doctype html>")) {
+      throw new Error(`SPA route ${spaRoute} failed: ${page.status} ${page.text.slice(0, 120)}`);
+    }
+  }
 
   const health = await req("/api/v1/health");
   if (health.status !== 200 || health.json?.backend !== "cloudflare-d1") {
