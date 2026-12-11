@@ -8,7 +8,7 @@ const config = {
   kit: {
     adapter:
       process.env.CLOUDFLARE_BUILD === "1"
-        ? adapterStatic({ fallback: "200.html", strict: false })
+        ? adapterStatic({ fallback: "index.html", strict: false })
         : adapter(),
     prerender: {
       handleUnseenRoutes: "ignore",
