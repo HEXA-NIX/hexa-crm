@@ -60,6 +60,16 @@ pub fn list_products(
     Ok(rows)
 }
 
+type ExistingProductMeta = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+);
+
 #[tauri::command]
 pub fn upsert_product(
     db: State<'_, Db>,
@@ -84,11 +94,11 @@ pub fn upsert_product(
     let active = input.active.unwrap_or(true) as i64;
 
     let is_update = input.id.is_some();
-    let (prev_pub, prev_pol, prev_src, prev_sup, prev_ver, prev_eta, prev_stock) = if let Some(id) = input.id {
-        let row: Result<(String, String, String, String, Option<String>, Option<String>, i64), _> = conn.query_row(
+    let (prev_pub, prev_pol, prev_src, prev_sup, prev_ver, prev_eta, prev_stock): ExistingProductMeta = if let Some(id) = input.id {
+        let row = conn.query_row(
             "SELECT COALESCE(publication_status, 'published'), COALESCE(sales_policy, 'own_stock'), COALESCE(supplier_source_status, 'not_applicable'), COALESCE(supply_status, 'not_applicable'), supplier_last_verified_at, availability_eta, stock FROM products WHERE id=?1",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, i64>(6)?)),
         );
         match row {
             Ok(tuple) => (Some(tuple.0), Some(tuple.1), Some(tuple.2), Some(tuple.3), tuple.4, tuple.5, tuple.6),
@@ -124,10 +134,10 @@ pub fn upsert_product(
                 return Err("No se puede publicar un producto dropshipping sin fecha de verificación del proveedor".into());
             }
         }
-        if sales_policy == "preorder" || sales_policy == "make_to_order" {
-            if availability_eta.as_deref().unwrap_or("").trim().is_empty() {
-                return Err("No se puede publicar un producto en preventa/bajo pedido sin ETA de disponibilidad".into());
-            }
+        if (sales_policy == "preorder" || sales_policy == "make_to_order")
+            && availability_eta.as_deref().unwrap_or("").trim().is_empty()
+        {
+            return Err("No se puede publicar un producto en preventa/bajo pedido sin ETA de disponibilidad".into());
         }
     }
 

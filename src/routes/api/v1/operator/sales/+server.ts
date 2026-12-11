@@ -27,7 +27,10 @@ export const POST: RequestHandler = async ({ request }) => {
     const sale = await sql.begin(async (tx) => {
       await setTenantRls(tx, operator.companyId);
       const prior = await tx`SELECT payload_hash, response FROM idempotency_keys WHERE company_id = ${operator.companyId} AND operation = 'operator.sale' AND key = ${idempotencyKey}`;
-      if (prior[0]) { if (prior[0].payload_hash !== payloadHash) throw new Error("idempotency_conflict"); return prior[0].response; }
+      if (prior[0]) {
+        if (prior[0].payload_hash !== payloadHash) throw new Error("idempotency_conflict");
+        return typeof prior[0].response === "string" ? JSON.parse(prior[0].response) : prior[0].response;
+      }
       if (input.customer_id) {
         const customer = await tx`SELECT id FROM customers WHERE id = ${input.customer_id} AND company_id = ${operator.companyId}`;
         if (!customer[0]) throw new Error("customer_not_found");
@@ -58,7 +61,7 @@ export const POST: RequestHandler = async ({ request }) => {
       }
       await tx`INSERT INTO cash_movements (kind, amount_cents, category, description, sale_id, company_id) VALUES ('income', ${total}, 'ventas', ${`Venta ${number}`}, ${created[0].id}, ${operator.companyId})`;
       const response = { id: created[0].id, number, total_cents: total, status: 'completed' };
-      await tx`INSERT INTO idempotency_keys (company_id, operation, key, payload_hash, response) VALUES (${operator.companyId}, 'operator.sale', ${idempotencyKey}, ${payloadHash}, ${JSON.stringify(response)}::jsonb)`;
+      await tx`INSERT INTO idempotency_keys (company_id, operation, key, payload_hash, response) VALUES (${operator.companyId}, 'operator.sale', ${idempotencyKey}, ${payloadHash}, ${tx.json(response)})`;
       return response;
     });
     return json(sale, { status: 201 });

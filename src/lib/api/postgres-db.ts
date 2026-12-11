@@ -416,6 +416,21 @@ export async function initDb() {
     );
   `;
   await sql`
+    CREATE TABLE IF NOT EXISTS users (
+      id SERIAL PRIMARY KEY,
+      username TEXT NOT NULL UNIQUE,
+      display_name TEXT NOT NULL,
+      avatar_data_url TEXT NOT NULL DEFAULT '',
+      role TEXT NOT NULL DEFAULT 'cajero',
+      pin_hash TEXT NOT NULL,
+      active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+      must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
+      temp_password_issued_at TIMESTAMP WITH TIME ZONE,
+      is_master BOOLEAN NOT NULL DEFAULT FALSE
+    );
+  `;
+  await sql`
     CREATE TABLE IF NOT EXISTS employees (
       id SERIAL PRIMARY KEY, company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
       user_id INTEGER REFERENCES users(id) ON DELETE SET NULL, first_name TEXT NOT NULL, last_name TEXT NOT NULL,
@@ -601,6 +616,7 @@ export async function initDb() {
       id SERIAL PRIMARY KEY,
       company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
       sale_id INTEGER REFERENCES sales(id) ON DELETE SET NULL,
+      rectifies_invoice_id INTEGER REFERENCES invoices(id) ON DELETE SET NULL,
       series TEXT NOT NULL DEFAULT 'F', number TEXT NOT NULL,
       kind TEXT NOT NULL DEFAULT 'complete', status TEXT NOT NULL DEFAULT 'issued',
       issued_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(), due_at DATE,
@@ -616,7 +632,9 @@ export async function initDb() {
   await sql`ALTER TABLE invoices ADD COLUMN IF NOT EXISTS operation_date DATE NOT NULL DEFAULT CURRENT_DATE`;
   await sql`ALTER TABLE invoices ADD COLUMN IF NOT EXISTS paid_cents INTEGER NOT NULL DEFAULT 0`;
   await sql`ALTER TABLE invoices ADD COLUMN IF NOT EXISTS payment_status TEXT NOT NULL DEFAULT 'pending'`;
+  await sql`ALTER TABLE invoices ADD COLUMN IF NOT EXISTS rectifies_invoice_id INTEGER REFERENCES invoices(id) ON DELETE SET NULL`;
   await sql`CREATE INDEX IF NOT EXISTS idx_invoices_company ON invoices(company_id, issued_at DESC)`;
+  await sql`CREATE INDEX IF NOT EXISTS idx_invoices_rectifies ON invoices(company_id, rectifies_invoice_id)`;
   await sql`
     CREATE TABLE IF NOT EXISTS invoice_payments (
       id SERIAL PRIMARY KEY, invoice_id INTEGER NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
@@ -697,22 +715,6 @@ export async function initDb() {
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
-    );
-  `;
-
-  await sql`
-    CREATE TABLE IF NOT EXISTS users (
-      id SERIAL PRIMARY KEY,
-      username TEXT NOT NULL UNIQUE,
-      display_name TEXT NOT NULL,
-      avatar_data_url TEXT NOT NULL DEFAULT '',
-      role TEXT NOT NULL DEFAULT 'cajero',
-      pin_hash TEXT NOT NULL,
-      active BOOLEAN NOT NULL DEFAULT TRUE,
-      created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
-      must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
-      temp_password_issued_at TIMESTAMP WITH TIME ZONE,
-      is_master BOOLEAN NOT NULL DEFAULT FALSE
     );
   `;
 
@@ -1808,6 +1810,7 @@ function formatInvoice(r: any): Invoice {
   return {
     id: Number(r.id), company_id: Number(r.company_id), sale_id: r.sale_id == null ? null : Number(r.sale_id),
     project_id: r.project_id == null ? null : Number(r.project_id),
+    rectifies_invoice_id: r.rectifies_invoice_id == null ? null : Number(r.rectifies_invoice_id),
     series: r.series, number: r.number, kind: r.kind, status: r.status,
     issued_at: toIso(r.issued_at), operation_date: toIso(r.operation_date).slice(0, 10), due_at: toIso(r.due_at) || null,
     seller_legal_name: r.seller_legal_name ?? "", seller_nif: r.seller_nif ?? "", seller_trade_name: r.seller_trade_name ?? "",
@@ -3832,9 +3835,10 @@ export const postgresApi = {
       if (Number(rectifying[0]?.count ?? 0) > 0) throw new Error("No se puede deshacer: la factura ya tiene un abono vinculado");
       if (invoice.status !== "cancelled") await tx`UPDATE invoices SET status='cancelled',updated_at=NOW() WHERE id=${invoice.id} AND company_id=${companyId}`;
       const updated = await tx`UPDATE budgets SET status='sent',invoice_id=NULL,converted_at=NULL,accepted_at=NULL,updated_at=NOW() WHERE id=${budget.id} AND company_id=${companyId} RETURNING *`;
-      return { budget: formatBudget(updated[0]), invoice, wasIssued: invoice.status === "issued" };
+      const profileRows = await tx`SELECT * FROM fiscal_profiles WHERE company_id=${companyId}`;
+      return { budget: formatBudget(updated[0]), invoice, wasIssued: invoice.status === "issued", profile: profileRows[0] ? formatFiscalProfile(profileRows[0]) : null };
     });
-    if (result.wasIssued) await this.appendVerifactuRecord({ ...result.invoice, status: "cancelled" }, null, "anulacion");
+    if (result.wasIssued) await this.appendVerifactuRecord({ ...result.invoice, status: "cancelled" }, result.profile, "anulacion");
     return result.budget;
   },
 
@@ -3895,7 +3899,7 @@ export const postgresApi = {
       const invoice = buildRectifyingInvoice({ id: 0, base, number, created_by: user.id, issued_at: issuedAt, notes: input.notes });
       invoice.series = series;
       invoice.operation_date = input.operation_date || base.operation_date;
-      const rows = await sql`INSERT INTO invoices (company_id,sale_id,series,number,kind,status,issued_at,operation_date,due_at,seller_legal_name,seller_nif,seller_trade_name,customer_id,customer_name,customer_nif,customer_email,lines,base_cents,vat_cents,irpf_rate,irpf_cents,total_cents,paid_cents,payment_status,notes,created_by) VALUES (${companyId},${invoice.sale_id},${invoice.series},${invoice.number},${invoice.kind},${invoice.status},${invoice.issued_at},${invoice.operation_date},${invoice.due_at},${invoice.seller_legal_name},${invoice.seller_nif},${invoice.seller_trade_name},${invoice.customer_id},${invoice.customer_name},${invoice.customer_nif},${invoice.customer_email},${sql.json(invoice.lines as any)},${invoice.base_cents},${invoice.vat_cents},${invoice.irpf_rate},${invoice.irpf_cents},${invoice.total_cents},0,'pending',${invoice.notes},${user.id}) RETURNING *`;
+      const rows = await sql`INSERT INTO invoices (company_id,sale_id,rectifies_invoice_id,series,number,kind,status,issued_at,operation_date,due_at,seller_legal_name,seller_nif,seller_trade_name,customer_id,customer_name,customer_nif,customer_email,lines,base_cents,vat_cents,irpf_rate,irpf_cents,total_cents,paid_cents,payment_status,notes,created_by) VALUES (${companyId},${invoice.sale_id},${base.id},${invoice.series},${invoice.number},${invoice.kind},${invoice.status},${invoice.issued_at},${invoice.operation_date},${invoice.due_at},${invoice.seller_legal_name},${invoice.seller_nif},${invoice.seller_trade_name},${invoice.customer_id},${invoice.customer_name},${invoice.customer_nif},${invoice.customer_email},${sql.json(invoice.lines as any)},${invoice.base_cents},${invoice.vat_cents},${invoice.irpf_rate},${invoice.irpf_cents},${invoice.total_cents},0,'pending',${invoice.notes},${user.id}) RETURNING *`;
       const saved = formatInvoice(rows[0]);
       const profileRows = await sql`SELECT * FROM fiscal_profiles WHERE company_id=${companyId}`;
       if (saved.status === "issued") await this.appendVerifactuRecord(saved, profileRows[0] ? formatFiscalProfile(profileRows[0]) : null, "alta");

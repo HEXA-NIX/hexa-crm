@@ -36,6 +36,7 @@
   import { planReorderSuggestions } from "$lib/inventory/reorder";
   import SortableHeader from "$lib/components/SortableHeader.svelte";
   import { sortedCopy, type SortDirection } from "$lib/list-sort";
+  import { loadInventorySnapshot, type InventorySectionKey } from "$lib/inventory/load-state";
 
   type TabType = "resumen" | "products" | "movements" | "locations" | "suppliers";
   let activeTab = $state<TabType>("resumen");
@@ -49,6 +50,8 @@
   let inventoryMovements = $state<InventoryMovement[]>([]);
 
   let loading = $state(true);
+  let loadError = $state<string | null>(null);
+  let sectionErrors = $state<Partial<Record<InventorySectionKey, string>>>({});
   let importing = $state(false);
   /** product_id → units sold (net) last 14 days */
   let sold14d = $state<Record<number, number>>({});
@@ -484,24 +487,37 @@
 
   async function load() {
     loading = true;
+    loadError = null;
+    sectionErrors = {};
     try {
-      const [pList, sList, wList, locList, balList, movList] = await Promise.all([
-        api.listProducts(false).catch(() => []),
-        api.listSuppliers().catch(() => []),
-        api.listWarehouses().catch(() => []),
-        api.listStockLocations().catch(() => []),
-        api.listStockBalances().catch(() => []),
-        api.listInventoryMovements({ limit: 300 }).catch(() => []),
-      ]);
-      products = pList;
-      suppliers = sList;
-      warehouses = wList;
-      stockLocations = locList;
-      stockBalances = balList;
-      inventoryMovements = movList;
-      await loadSoldMap();
+      const snapshot = await loadInventorySnapshot({
+        listProducts: () => api.listProducts(false),
+        listSuppliers: () => api.listSuppliers(),
+        listWarehouses: () => api.listWarehouses(),
+        listStockLocations: () => api.listStockLocations(),
+        listStockBalances: () => api.listStockBalances(),
+        listInventoryMovements: () => api.listInventoryMovements({ limit: 300 }),
+      });
+      products = snapshot.products;
+      suppliers = snapshot.suppliers;
+      warehouses = snapshot.warehouses;
+      stockLocations = snapshot.stockLocations;
+      stockBalances = snapshot.stockBalances;
+      inventoryMovements = snapshot.inventoryMovements;
+      sectionErrors = snapshot.sectionErrors;
+      loadError = snapshot.loadError;
+      if (snapshot.loadError) {
+        showToast(snapshot.loadError, "err");
+      }
+      if (!snapshot.sectionErrors.products) {
+        await loadSoldMap();
+      } else {
+        sold14d = {};
+      }
     } catch (e) {
-      showToast(e instanceof Error ? e.message : "Error al cargar datos de inventario", "err");
+      const message = e instanceof Error ? e.message : "Error al cargar datos de inventario";
+      loadError = message;
+      showToast(message, "err");
     } finally {
       loading = false;
     }
@@ -816,6 +832,20 @@
     </Button>
   </div>
 
+  <!-- Error Banner when one or more inventory endpoints fail -->
+  {#if !loading && loadError}
+    <div
+      class="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-sm text-rose-100"
+      role="alert"
+    >
+      <div class="min-w-0">
+        <p class="font-semibold text-rose-200">Error de carga en Inventario</p>
+        <p class="mt-0.5 text-xs text-rose-100/85">{loadError}</p>
+      </div>
+      <Button variant="secondary" class="shrink-0" onclick={load}>Reintentar</Button>
+    </div>
+  {/if}
+
   <!-- Content Loading Skeleton -->
   {#if loading}
     <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4 mb-6">
@@ -986,7 +1016,11 @@
             Ver historial completo ➔
           </Button>
         </div>
-        {#if inventoryMovements.length === 0}
+        {#if sectionErrors.inventoryMovements}
+          <div class="p-8 text-center text-sm text-rose-200" role="alert">
+            No se pudieron cargar los movimientos: {sectionErrors.inventoryMovements}
+          </div>
+        {:else if inventoryMovements.length === 0}
           <div class="p-8 text-center text-sm text-[var(--color-muted-dim)]">
             No hay movimientos de inventario registrados aún.
           </div>
@@ -1140,7 +1174,11 @@
         </Card>
       {/if}
 
-      {#if filteredProducts.length === 0}
+      {#if sectionErrors.products}
+        <EmptyState title="No se pudieron cargar los productos" description={sectionErrors.products}>
+          <Button onclick={load}>Reintentar</Button>
+        </EmptyState>
+      {:else if filteredProducts.length === 0}
         <EmptyState title="Sin productos" description="No hay productos que coincidan con la búsqueda.">
           <Button onclick={openCreate}>Crear producto</Button>
         </EmptyState>
@@ -1286,7 +1324,11 @@
         </div>
       </div>
 
-      {#if filteredMovements.length === 0}
+      {#if sectionErrors.inventoryMovements}
+        <EmptyState title="No se pudieron cargar los movimientos" description={sectionErrors.inventoryMovements}>
+          <Button onclick={load}>Reintentar</Button>
+        </EmptyState>
+      {:else if filteredMovements.length === 0}
         <EmptyState title="Sin movimientos" description="No se han encontrado registros de movimiento con los filtros seleccionados.">
           <Button onclick={() => openMovementModal()}>Registrar movimiento</Button>
         </EmptyState>
@@ -1300,12 +1342,10 @@
                   <SortableHeader label="Producto" active={movementSortKey === "product"} direction={movementSortDirection} onclick={() => sortInventoryMovements("product")} />
                   <SortableHeader label="Tipo Movimiento" active={movementSortKey === "type"} direction={movementSortDirection} onclick={() => sortInventoryMovements("type")} />
                   <SortableHeader label="Dirección (Origen ➔ Destino)" active={movementSortKey === "direction"} direction={movementSortDirection} onclick={() => sortInventoryMovements("direction")} />
-                  <th class="px-4 py-3 font-medium">Dirección (Origen ➔ Destino)</th>
                   <SortableHeader label="Cantidad" active={movementSortKey === "quantity"} direction={movementSortDirection} onclick={() => sortInventoryMovements("quantity")} />
                   <SortableHeader label="Motivo" active={movementSortKey === "reason"} direction={movementSortDirection} onclick={() => sortInventoryMovements("reason")} />
                   <SortableHeader label="Usuario / Actor" active={movementSortKey === "user"} direction={movementSortDirection} onclick={() => sortInventoryMovements("user")} />
                   <SortableHeader label="Notas / Ref" active={movementSortKey === "notes"} direction={movementSortDirection} onclick={() => sortInventoryMovements("notes")} />
-                  <th class="px-4 py-3 font-medium">Notas / Ref</th>
                   <th class="px-4 py-3 font-medium text-right">Acción</th>
                 </tr>
               </thead>
@@ -1374,7 +1414,11 @@
             </div>
           </div>
 
-          {#if warehouses.length === 0}
+          {#if sectionErrors.warehouses}
+            <Card lift={false} class="p-6 text-center text-sm text-rose-200" role="alert">
+              No se pudieron cargar los almacenes: {sectionErrors.warehouses}
+            </Card>
+          {:else if warehouses.length === 0}
             <Card lift={false} class="p-6 text-center text-sm text-[var(--color-muted-dim)]">
               No hay almacenes configurados. Se utiliza el almacén por defecto del sistema.
             </Card>
@@ -1418,7 +1462,11 @@
             </div>
           </div>
 
-          {#if stockLocations.length === 0}
+          {#if sectionErrors.stockLocations}
+            <Card lift={false} class="p-6 text-center text-sm text-rose-200" role="alert">
+              No se pudieron cargar las ubicaciones: {sectionErrors.stockLocations}
+            </Card>
+          {:else if stockLocations.length === 0}
             <Card lift={false} class="p-6 text-center text-sm text-[var(--color-muted-dim)]">
               No hay ubicaciones de stock registradas.
             </Card>
@@ -1480,7 +1528,11 @@
           </div>
           <Button onclick={() => openSupplier()}>+ Nuevo proveedor</Button>
         </div>
-        {#if suppliers.length === 0}
+        {#if sectionErrors.suppliers}
+          <div class="p-6 text-center text-sm text-rose-200" role="alert">
+            No se pudieron cargar los proveedores: {sectionErrors.suppliers}
+          </div>
+        {:else if suppliers.length === 0}
           <p class="p-6 text-sm text-[var(--color-muted)]">Aún no hay proveedores guardados. Crea el primero para reutilizarlo en tu catálogo.</p>
         {:else}
           <div class="overflow-x-auto">

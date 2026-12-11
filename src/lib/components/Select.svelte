@@ -32,13 +32,41 @@
   } = $props();
 
   let open = $state(false);
+  let openUp = $state(false);
+  let menuMaxHeight = $state(240);
   let rootEl: HTMLDivElement | undefined = $state();
+  let triggerEl: HTMLButtonElement | undefined = $state();
 
   const selected = $derived(options.find((o) => o.value === value));
   const display = $derived(selected?.label ?? placeholder);
 
+  function updateMenuPlacement() {
+    if (!triggerEl || typeof window === "undefined") return;
+    const rect = triggerEl.getBoundingClientRect();
+    const margin = 12;
+    const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - margin);
+    const spaceAbove = Math.max(0, rect.top - margin);
+    const estimatedHeight = Math.min(240, Math.max(120, options.length * 52 + 12));
+    openUp = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
+    const available = openUp ? spaceAbove : spaceBelow;
+    menuMaxHeight = Math.max(120, Math.min(240, Math.floor(available || 240)));
+  }
+
+  $effect(() => {
+    if (!open || typeof document === "undefined" || typeof window === "undefined") return;
+    updateMenuPlacement();
+    const onScrollOrResize = () => updateMenuPlacement();
+    window.addEventListener("resize", onScrollOrResize);
+    document.addEventListener("scroll", onScrollOrResize, true);
+    return () => {
+      window.removeEventListener("resize", onScrollOrResize);
+      document.removeEventListener("scroll", onScrollOrResize, true);
+    };
+  });
+
   function toggle() {
     if (disabled) return;
+    if (!open) updateMenuPlacement();
     open = !open;
   }
 
@@ -58,6 +86,7 @@
     if (!open) return;
     if (e.key === "Escape") {
       open = false;
+      triggerEl?.focus();
       e.preventDefault();
     }
   }
@@ -72,6 +101,7 @@
 
   <div class="relative">
     <button
+      bind:this={triggerEl}
       type="button"
       class="select-trigger field flex w-full items-center justify-between gap-2 text-left {open
         ? 'select-trigger-open'
@@ -112,9 +142,13 @@
 
     {#if open}
       <ul
-        class="select-menu absolute left-0 right-0 z-[80] mt-1.5 max-h-60 overflow-y-auto py-1"
+        class="select-menu absolute left-0 right-0 z-[80] overflow-y-auto py-1 {openUp
+          ? 'bottom-full mb-1.5'
+          : 'top-full mt-1.5'}"
+        style="max-height: {menuMaxHeight}px;"
+        data-placement={openUp ? "top" : "bottom"}
         role="listbox"
-        transition:fly={{ y: -6, duration: 160 }}
+        transition:fly={{ y: openUp ? 6 : -6, duration: 160 }}
       >
         {#each options as opt}
           <li role="option" aria-selected={opt.value === value}>
