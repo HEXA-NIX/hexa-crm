@@ -11,7 +11,7 @@ y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ---
 
-## [0.4.0] — 2026-11-22
+## [0.4.0] — 2026-12-11
 
 Release mayor que consolida **Proyectos** (cartera multiempresa, subtareas, documentación, solicitudes, sprints híbridos, economía, hitos y portal de cliente), **Facturación emitida y recibida**, **Presupuestos PDF**, **Gastos/WhatsApp OCR**, **Google Drive**, **Personal/nóminas**, **Financiación**, preparación local VERI\*FACTU e integración con **Orca**.
 
@@ -46,6 +46,9 @@ Release mayor que consolida **Proyectos** (cartera multiempresa, subtareas, docu
   - Alta de empresas independientes desde Ajustes, ficha completa de Empresa (razón social, NIF/CIF, entidad, dirección, logo con marco Hexa), visión consolidada en Dashboard y foto de perfil de usuarios del equipo.
   - Selector de fechas HEXA unificado, selector de rango de dos meses en Facturas, ordenación en cabeceras de tablas principales (`SortableHeader`), inputs monetarios con separadores de miles en formato español, submenú lateral de Ventas (Facturas, Presupuestos, Servicios) y diálogos visuales que reemplazan `alert`/`confirm`/`prompt` nativos.
   - Zonas de carga con arrastrar y soltar en documentos, logos de proyecto y fotos de usuario.
+- **Worker Cloudflare / D1 y Suite E2E:**
+  - Paridad de inventario y TPV en `workers/cloudflare/src/index.ts`: almacenes, ubicaciones, proveedores, saldos, movimientos con reversión, `create_sale` RPC, estadísticas reales de `dashboard_stats` y endpoints `/api/v1/health` y `/api/v1/operator/*` (incluyendo `POST /api/v1/operator/sales` idempotente).
+  - Scripts opcionales `npm run test:central-e2e` (PostgreSQL autohospedado y `HEXA_CENTRAL_MODE=1`) y `npm run test:d1-e2e` (Wrangler D1 local).
 
 ### Changed
 
@@ -67,11 +70,13 @@ Release mayor que consolida **Proyectos** (cartera multiempresa, subtareas, docu
 - Trabajo preselecciona al usuario conectado al filtrar y crear tareas/subtareas; los hitos económicos impiden repetir mes y siempre ofrecen 36 meses.
 - Las tareas en Validación dejan de contarse como vencidas del responsable; el Kanban mantiene seis columnas visibles/desplazables, altura uniforme y cabeceras adherentes.
 - Editar el teléfono propio actualiza la disponibilidad de WhatsApp QR al instante; las subidas a Google Drive muestran el documento arriba y limpian el selector al terminar; el resumen WhatsApp excluye registros sin fecha válida.
+- Corrige la inicialización en PostgreSQL (`users` antes que `employees`), añade `rectifies_invoice_id` a `invoices`, registra la `anulacion` VERI\*FACTU con perfil fiscal activo al reabrir presupuestos facturados y corrige el replay idempotente JSONB de `POST /api/v1/operator/sales`.
+- Corrige fallos silenciosos en Inventario (`Promise.allSettled` con alertas y cabeceras alineadas), la insignia de sección padre en rutas anidadas, el submenú `TPV y tickets` bajo Ventas, el estado guiado local en Presupuestos, la alerta vacía de `ProductEditor`, el ajuste en barra de `RichDescriptionEditor`, la apertura adaptativa al viewport en `Select`, avisos de `cargo clippy` y fechas relativas en tests de Trabajo.
 
 ### Migration & Ops notes
 
-- **PostgreSQL y browser store:** las migraciones del esquema PostgreSQL y del almacenamiento local se aplican automáticamente al iniciar; en PostgreSQL se crean perfiles fiscales y ajustes por defecto para todas las empresas activas.
-- **Cloudflare D1 (`crm.nix-0.com`):** esta versión mantiene el despliegue estático + Worker D1 existente para salud, operador, usuarios y TPV/ventas básicas; los comandos RPC de `/proyectos`, `/trabajo`, facturación, gastos, personal y WhatsApp aún no están implementados en `workers/cloudflare/src/index.ts` (operan en modo local y Node+PostgreSQL central).
+- **PostgreSQL y browser store:** las migraciones del esquema PostgreSQL (incluyendo `rectifies_invoice_id` y `users` previo a `employees`) y del almacenamiento local se aplican automáticamente al iniciar; en PostgreSQL se crean perfiles fiscales y ajustes por defecto para todas las empresas activas.
+- **Cloudflare D1 (`crm.nix-0.com`):** añade las migraciones `0003_inventory_foundation.sql` (almacenes, ubicaciones, saldos, movimientos, proveedores y columnas de catálogo) y `0004_operator_idempotency.sql` (`idempotency_keys`), ampliando `workers/cloudflare/src/index.ts` con inventario multi-almacén, ventas RPC/REST idempotentes, dashboard real y manejo HTTP explícito; los comandos RPC de `/proyectos`, `/trabajo`, facturación, gastos, personal y WhatsApp siguen pendientes en D1 (operativos en modo local y Node+PostgreSQL central).
 - **VERI\*FACTU:** el módulo incluido es exclusivamente preparación local (encadenado SHA-256 y QR de pruebas) y **no** sustituye una certificación ni realiza remisión automática a la AEAT.
 
 ---

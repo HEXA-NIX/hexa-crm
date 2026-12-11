@@ -123,7 +123,7 @@
     </button>
   </div>
   <div class="overflow-hidden rounded-xl border border-[var(--color-border)] focus-within:border-[var(--color-purple)]">
-    <div class="flex items-center gap-1 border-b border-[var(--color-border-soft)] bg-black/20 p-1.5" aria-label="Formato de la descripción">
+    <div class="flex flex-wrap items-center gap-1 border-b border-[var(--color-border-soft)] bg-black/20 p-1.5" aria-label="Formato de la descripción">
       <button type="button" class="rounded-md px-2.5 py-1 text-xs font-bold text-[var(--color-muted)] hover:bg-white/10 hover:text-white" title="Negrita" onclick={() => wrapSelection("**")}>B</button>
       <button type="button" class="rounded-md px-2.5 py-1 text-xs italic text-[var(--color-muted)] hover:bg-white/10 hover:text-white" title="Cursiva" onclick={() => wrapSelection("*")}>I</button>
       <span class="mx-1 h-4 w-px bg-[var(--color-border)]"></span>

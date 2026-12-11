@@ -124,6 +124,7 @@ export function buildRectifyingInvoice(input: {
     ...input.base,
     id: input.id,
     sale_id: input.base.sale_id,
+    rectifies_invoice_id: input.base.id,
     number: input.number,
     kind: "rectifying",
     status: "issued",

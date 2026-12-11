@@ -117,7 +117,7 @@
 
   $effect(() => {
     const path = $page.url.pathname;
-    salesMenuOpen = ["/facturas", "/presupuestos", "/servicios"].some((prefix) => path.startsWith(prefix));
+    salesMenuOpen = ["/ventas", "/facturas", "/presupuestos", "/servicios"].some((prefix) => path.startsWith(prefix));
   });
 
   async function logout() {
@@ -191,6 +191,7 @@
               {#if link.label === "Ventas" && salesMenuOpen && !collapsed}
                 <div class="sidebar-sales-children" aria-label="Opciones de ventas">
                   {#each [
+                    { href: "/ventas", label: "TPV y tickets" },
                     { href: "/facturas", label: "Facturas" },
                     { href: "/presupuestos", label: "Presupuestos" },
                     { href: "/servicios", label: "Servicios" },

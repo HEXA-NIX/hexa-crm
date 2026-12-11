@@ -386,6 +386,7 @@ export type Invoice = {
   company_id: number;
   sale_id: number | null;
   project_id?: number | null;
+  rectifies_invoice_id?: number | null;
   series: string;
   number: string;
   kind: InvoiceKind;

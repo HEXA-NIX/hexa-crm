@@ -645,13 +645,22 @@ describe("Trabajo Backend & API Tests", () => {
       expect(updated.name).toBe("Proyecto Rediseño V2");
       expect(updated.status).toBe("active");
 
+      const futureMonth = (monthsAhead: number) => {
+        const now = new Date();
+        const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + monthsAhead, 1));
+        return d.toISOString().slice(0, 7);
+      };
+      const month0 = futureMonth(0);
+      const month1 = futureMonth(1);
+      const month2 = futureMonth(2);
+
       const ownProject = await browserApi.upsertWorkProject(
         {
           name: "Proyecto interno",
           customer_id: null,
           revenue_milestones: [
-            { amount_cents: 20000, target_month: "2026-11" },
-            { amount_cents: 30000, target_month: "2026-12" },
+            { amount_cents: 20000, target_month: month0 },
+            { amount_cents: 30000, target_month: month1 },
           ],
         },
         adminToken,
@@ -667,14 +676,14 @@ describe("Trabajo Backend & API Tests", () => {
             {
               id: ownProject.revenue_milestones[0].id,
               amount_cents: 25000,
-              target_month: "2027-01",
+              target_month: month2,
             },
           ],
         },
         adminToken,
       );
       expect(updatedOwnProject.revenue_milestones).toEqual([
-        expect.objectContaining({ amount_cents: 25000, target_month: "2027-01" }),
+        expect.objectContaining({ amount_cents: 25000, target_month: month2 }),
       ]);
       const reloadedOwnProject = await browserApi.getWorkProject(ownProject.uid, adminToken);
       expect(reloadedOwnProject.revenue_milestones).toHaveLength(1);
