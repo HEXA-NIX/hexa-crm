@@ -11,6 +11,23 @@ y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ---
 
+## [0.5.0] — 2026-12-11
+
+### Added
+
+- **ChatGPT OAuth (Sign in with ChatGPT) y OpenAI API**:
+  - Inicio de sesión oficial **OAuth 2.0 + PKCE (`S256`)** (`POST /api/ai/openai/connect`, `GET /api/ai/openai/callback`, `GET /api/ai/openai/status`, `POST /api/ai/openai/disconnect`) con scopes `openid profile email offline_access resource.invoke chatgpt.tokens.use.direct`, ejecución sobre OpenAI **Responses API** (`/v1/responses`, `store: false`, `stream: true`), renovación automática de tokens y cifrado **AES-256-GCM** en servidor (`HEXA_MASTER_ENCRYPTION_KEY` / `OPENAI_OAUTH_ENCRYPTION_KEY`).
+  - Módulo compartido Web-Standard ([src/lib/ai/provider.ts](src/lib/ai/provider.ts), [src/lib/ai/openai-oauth.ts](src/lib/ai/openai-oauth.ts), [src/lib/ai/oauth-crypto.ts](src/lib/ai/oauth-crypto.ts)) compatible con ChatGPT OAuth, OpenAI API key (`OPENAI_API_KEY`) y Ollama.
+  - Paridad en el **Cloudflare Worker** (`POST /api/ai/stream`, RPC `ollama_health` y `ai_chat` con contexto real por empresa en D1) y nueva migración D1 `workers/cloudflare/migrations/0005_openai_oauth.sql` (`openai_oauth_states`, `openai_oauth_connections`), además de tablas equivalentes en PostgreSQL.
+  - Panel **ChatGPT OAuth · tu suscripción** en *Ajustes → Asistente IA* con botón «Continuar con ChatGPT», selector de proveedor (`auto` / `openai_oauth` / `openai` / `ollama`), `Client ID OAuth` (`oaiapp_...`) y selector de modelos OpenAI/Ollama.
+
+### Fixed
+
+- `AiDrawer.svelte` en modo local (`VITE_CRM_MODE=local`) y Tauri pasa a usar `api.aiChat()` en lugar de exigir `POST /api/ai/stream` (PostgreSQL).
+- Amplía pruebas unitarias (`src/lib/ai/provider.test.ts`, `src/lib/ai/openai-oauth.test.ts`, `src/lib/api/cloudflare-worker.test.ts`) y la verificación E2E sobre Wrangler/D1 (`scripts/verify-d1-e2e.mjs`).
+
+---
+
 ## [0.4.1] — 2026-12-11
 
 ### Fixed
