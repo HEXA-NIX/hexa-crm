@@ -1,6 +1,6 @@
-import type { DashboardStats, Product, Sale } from "$lib/types";
-import { countsInBusinessTotals } from "$lib/sales/cancel-sale";
-import { planReorderSuggestions } from "$lib/inventory/reorder";
+import type { DashboardStats, Product, Sale } from "../types";
+import { countsInBusinessTotals } from "../sales/cancel-sale";
+import { planReorderSuggestions } from "../inventory/reorder";
 
 export type StoreToolResult = {
   name: "get_dashboard_stats" | "list_low_stock" | "sales_summary" | "suggest_reorder";

@@ -2,7 +2,12 @@
   import { confirmDialog } from "$lib/stores/confirm-dialog";
   import { onMount } from "svelte";
   import { api, supportsOrcaWorker, usesLocalOrcaBridge } from "$lib/api/client";
-  import type { AuthUser, Company, CompanyEntityType, Settings, UserInput, UserRole, WorkProject } from "$lib/types";
+  import type { AiHealth, AuthUser, Company, CompanyEntityType, OpenAiOAuthStatus, Settings, UserInput, UserRole, WorkProject } from "$lib/types";
+  import {
+    DEFAULT_OPENAI_BASE_URL,
+    DEFAULT_OPENAI_MODEL,
+    RECOMMENDED_OPENAI_MODELS,
+  } from "$lib/ai/provider";
   import { VAT_RATES, vatLabel, type VatRate } from "$lib/vat";
   import Button from "$lib/components/Button.svelte";
   import Card from "$lib/components/Card.svelte";
@@ -55,7 +60,10 @@
   } from "$lib/work/orca-bridge";
 
   let settings = $state<Settings | null>(null);
-  let health = $state<{ ok: boolean; models: string[] } | null>(null);
+  let health = $state<AiHealth | null>(null);
+  let openaiOAuth = $state<OpenAiOAuthStatus | null>(null);
+  let openaiOAuthBusy = $state(false);
+  let openaiOAuthError = $state("");
   let users = $state<AuthUser[]>([]);
   let clientProjects = $state<WorkProject[]>([]);
   let loading = $state(true);
@@ -232,7 +240,14 @@
   async function load() {
     loading = true;
     try {
-      settings = await api.getSettings();
+      const loaded = await api.getSettings();
+      settings = {
+        ...loaded,
+        ai_provider: loaded.ai_provider ?? "auto",
+        openai_model: loaded.openai_model ?? DEFAULT_OPENAI_MODEL,
+        openai_base_url: loaded.openai_base_url ?? DEFAULT_OPENAI_BASE_URL,
+        openai_oauth_client_id: loaded.openai_oauth_client_id ?? "",
+      };
       defaultVatStr = String(settings.default_vat);
       setIdleTimeoutMinutes(settings.idle_timeout_minutes);
       // Ollama is optional in the web Worker. Its unavailable RPC must not
@@ -245,6 +260,11 @@
       if ($isAdmin) {
         users = await api.listUsers();
         clientProjects = (await api.listWorkProjects()).filter((project) => project.status !== "archived");
+      }
+      try {
+        openaiOAuth = await api.openaiOAuthStatus();
+      } catch {
+        openaiOAuth = null;
       }
     } catch (e) {
       showToast(e instanceof Error ? e.message : "Error", "err");
@@ -282,7 +302,24 @@
     if (!settings) return;
     try {
       settings.default_vat = Number(defaultVatStr) as VatRate;
-      settings = await api.updateSettings(settings);
+      const saved = await api.updateSettings(settings);
+      settings = {
+        ...saved,
+        ai_provider: saved.ai_provider ?? "auto",
+        openai_model: saved.openai_model ?? DEFAULT_OPENAI_MODEL,
+        openai_base_url: saved.openai_base_url ?? DEFAULT_OPENAI_BASE_URL,
+        openai_oauth_client_id: saved.openai_oauth_client_id ?? "",
+      };
+      try {
+        health = await api.ollamaHealth();
+      } catch {
+        health = null;
+      }
+      try {
+        openaiOAuth = await api.openaiOAuthStatus();
+      } catch {
+        openaiOAuth = null;
+      }
       setIdleTimeoutMinutes(settings.idle_timeout_minutes);
       showToast("Ajustes guardados");
     } catch (e) {
@@ -638,8 +675,104 @@
     if (settings) settings.ollama_model = m;
   }
 
+  function selectOpenAiModel(m: string) {
+    if (settings) settings.openai_model = m;
+  }
+
+  async function refreshAiStates() {
+    try {
+      openaiOAuth = await api.openaiOAuthStatus();
+    } catch {
+      openaiOAuth = null;
+    }
+    try {
+      health = await api.ollamaHealth();
+    } catch {
+      health = null;
+    }
+  }
+
+  async function connectChatGptOAuth() {
+    if (openaiOAuthBusy) return;
+    openaiOAuthBusy = true;
+    openaiOAuthError = "";
+    const popup = typeof window !== "undefined"
+      ? window.open("", "hexa-openai-oauth", "popup,width=560,height=720")
+      : null;
+    try {
+      if ($isAdmin && settings) {
+        const nextClientId = (settings.openai_oauth_client_id ?? "").trim();
+        await api.updateSettings({ openai_oauth_client_id: nextClientId });
+      }
+      const { authorization_url } = await api.openaiOAuthConnect();
+      if (!popup) {
+        throw new Error("El navegador bloqueó la ventana emergente de ChatGPT");
+      }
+      popup.location.href = authorization_url;
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+          window.clearTimeout(timeout);
+          window.clearInterval(closedPoll);
+          window.removeEventListener("message", onMessage);
+        };
+        const timeout = window.setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error("La autorización con ChatGPT ha caducado"));
+        }, 5 * 60_000);
+        const closedPoll = window.setInterval(() => {
+          if (settled || !popup.closed) return;
+          settled = true;
+          cleanup();
+          reject(new Error("Ventana de inicio de sesión cerrada antes de completar OAuth"));
+        }, 600);
+        function onMessage(event: MessageEvent) {
+          if (event.origin !== window.location.origin || event.data?.type !== "hexa-openai-oauth") return;
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (event.data.ok) resolve();
+          else reject(new Error(event.data.message || "ChatGPT no autorizó la conexión"));
+        }
+        window.addEventListener("message", onMessage);
+      });
+      await refreshAiStates();
+      showToast("ChatGPT conectado con OAuth");
+    } catch (e) {
+      if (popup && !popup.closed) popup.close();
+      const msg = e instanceof Error ? e.message : "No se pudo conectar ChatGPT";
+      openaiOAuthError = msg;
+      showToast(msg, "err");
+    } finally {
+      openaiOAuthBusy = false;
+    }
+  }
+
+  async function disconnectChatGptOAuth() {
+    if (openaiOAuthBusy) return;
+    openaiOAuthBusy = true;
+    openaiOAuthError = "";
+    try {
+      await api.openaiOAuthDisconnect();
+      await refreshAiStates();
+      showToast("ChatGPT OAuth desconectado");
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "No se pudo desconectar ChatGPT";
+      openaiOAuthError = msg;
+      showToast(msg, "err");
+    } finally {
+      openaiOAuthBusy = false;
+    }
+  }
+
   function isConfiguredModelAvailable() {
     if (!settings || !health?.models.length) return false;
+    if (health.provider === "openai" || health.provider === "openai_oauth") {
+      const selectedOpenAi = (settings.openai_model ?? "").trim();
+      return Boolean(selectedOpenAi && health.models.includes(selectedOpenAi));
+    }
     const selected = settings.ollama_model.replace(/:latest$/, "");
     return health.models.some((model) => model.replace(/:latest$/, "") === selected);
   }
@@ -1079,7 +1212,7 @@
           <div class="relative">
             <div class="mb-4 flex flex-wrap items-start justify-between gap-3">
               <div>
-                <p class="section-label mb-1">Inteligencia local</p>
+                <p class="section-label mb-1">Inteligencia artificial</p>
                 <h2 class="text-lg font-semibold text-radiant-bright">{activeMeta.title}</h2>
                 <p class="mt-1 text-sm text-[var(--color-muted)]">{activeMeta.hint}</p>
               </div>
@@ -1090,36 +1223,173 @@
                 <Button onclick={save} data-ajustes-save>Guardar ajustes</Button>
               </div>
             </div>
-            <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
-              <Input label="URL de Ollama" bind:value={settings.ollama_url} />
-              <Input label="Modelo" bind:value={settings.ollama_model} placeholder="qwen3.5:4b" />
+
+            <div class="mb-4 max-w-md">
+              <Select
+                label="Proveedor de IA"
+                bind:value={settings.ai_provider}
+                options={[
+                  { value: "auto", label: "Automático (ChatGPT OAuth → OpenAI API → Ollama)" },
+                  { value: "openai_oauth", label: "ChatGPT OAuth (tu suscripción)" },
+                  { value: "openai", label: "OpenAI API (clave API)" },
+                  { value: "ollama", label: "Ollama local / remoto" },
+                ]}
+              />
             </div>
-            {#if health?.models?.length}
-              <p class="mt-3 text-xs text-[var(--color-muted)]">La lectura de tickets e imágenes usa automáticamente <strong class="text-purple-200">llama3.2-vision</strong>; el campo “Modelo” corresponde al asistente de texto.</p>
-              <p class="section-label mt-4 mb-2 !normal-case !tracking-wide">Modelos detectados</p>
+
+            <div class="mb-4 rounded-2xl border border-purple-400/25 bg-purple-500/[0.06] p-4" data-openai-oauth-panel>
+              <div class="mb-3 flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <p class="section-label">ChatGPT OAuth · tu suscripción</p>
+                  <p class="mt-1 text-xs text-[var(--color-muted)]">
+                    Inicia sesión con tu cuenta de OpenAI (PKCE) sin pegar claves API. Usa el límite incluido en tu suscripción ChatGPT.
+                  </p>
+                </div>
+                <Badge tone={openaiOAuth?.connected ? "ok" : "warn"}>
+                  {openaiOAuth?.connected ? `Conectado${openaiOAuth.account_email ? ` · ${openaiOAuth.account_email}` : ""}` : "Sin conectar"}
+                </Badge>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="ai"
+                  onclick={connectChatGptOAuth}
+                  disabled={openaiOAuthBusy || openaiOAuth?.mode === "needs_client_id" || openaiOAuth?.encryption_key_configured === false}
+                  data-openai-oauth-connect
+                >
+                  {openaiOAuthBusy ? "Conectando…" : openaiOAuth?.connected ? "Reconectar con ChatGPT" : "Continuar con ChatGPT"}
+                </Button>
+                {#if openaiOAuth?.connected}
+                  <Button
+                    variant="secondary"
+                    onclick={disconnectChatGptOAuth}
+                    disabled={openaiOAuthBusy}
+                    data-openai-oauth-disconnect
+                  >
+                    Desconectar
+                  </Button>
+                {/if}
+              </div>
+
+              {#if openaiOAuth?.connected && !openaiOAuth.has_direct_plan_scope}
+                <p class="mt-3 rounded-xl border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-100/90">
+                  La sesión conectada no incluye el permiso <code class="text-amber-50">chatgpt.tokens.use.direct</code>. Reconecta para autorizar el uso directo de tu suscripción.
+                </p>
+              {/if}
+
+              {#if openaiOAuth && !openaiOAuth.encryption_key_configured}
+                <p class="mt-3 rounded-xl border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-100/90">
+                  Falta el secreto de cifrado <code class="text-amber-50">HEXA_MASTER_ENCRYPTION_KEY</code> (o <code class="text-amber-50">OPENAI_OAUTH_ENCRYPTION_KEY</code>) en el servidor / Worker para almacenar tokens OAuth cifrados.
+                </p>
+              {/if}
+
+              {#if openaiOAuth?.mode === "needs_client_id"}
+                <div class="mt-3 rounded-xl border border-amber-400/25 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-100/90 space-y-1">
+                  <p>
+                    En un dominio HTTPS público necesitas un <strong>Client ID OAuth</strong> registrado en <code class="text-amber-50">platform.openai.com</code> → <em>OAuth apps</em> (en <code class="text-amber-50">localhost</code> es automático).
+                  </p>
+                  <p class="text-amber-100/80">
+                    URL de callback requerida: <code class="break-all text-amber-50">{openaiOAuth.redirect_uri}</code>
+                  </p>
+                </div>
+              {:else if openaiOAuth?.redirect_uri}
+                <p class="mt-3 text-[11px] text-[var(--color-muted-dim)]">
+                  Callback OAuth: <code class="break-all text-[var(--color-muted)]">{openaiOAuth.redirect_uri}</code>
+                </p>
+              {/if}
+
+              <div class="mt-3 max-w-md">
+                <Input
+                  label="Client ID OAuth de OpenAI"
+                  bind:value={settings.openai_oauth_client_id}
+                  placeholder="oaiapp_... (automático en localhost)"
+                />
+              </div>
+
+              {#if openaiOAuthError}
+                <p class="mt-3 rounded-xl border border-rose-500/20 bg-rose-500/10 px-3 py-2 text-xs text-rose-200/90">
+                  {openaiOAuthError}
+                </p>
+              {/if}
+            </div>
+
+            <div class="rounded-2xl border border-[var(--color-border)] bg-black/20 p-4">
+              <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <p class="section-label">OpenAI · modelo y clave API opcional</p>
+                <Badge tone={health?.openai_key_configured ? "ok" : "warn"}>
+                  {health?.openai_key_configured ? "OPENAI_API_KEY activa en el servidor" : "Clave API no configurada"}
+                </Badge>
+              </div>
+              <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <Input label="Modelo OpenAI" bind:value={settings.openai_model} placeholder={DEFAULT_OPENAI_MODEL} />
+                <Input label="URL base OpenAI" bind:value={settings.openai_base_url} placeholder={DEFAULT_OPENAI_BASE_URL} />
+              </div>
+
+              {#if health?.openai_key_configured}
+                <p class="mt-3 text-xs text-emerald-200/90">
+                  Clave <code class="text-emerald-100">OPENAI_API_KEY</code> detectada como respaldo en el servidor.
+                </p>
+              {:else}
+                <p class="mt-3 text-xs text-[var(--color-muted)]">
+                  Solo necesaria si prefieres usar clave API en lugar de OAuth. Guárdala en los secretos del servidor (<code class="text-[var(--color-text)]">OPENAI_API_KEY</code>).
+                </p>
+              {/if}
+
+              {#if (health?.provider === "openai" || health?.provider === "openai_oauth") && !health.ok && health.error}
+                <p class="mt-2 rounded-xl border border-rose-500/20 bg-rose-500/10 px-3 py-2 text-xs text-rose-200/90">
+                  {health.error}
+                </p>
+              {/if}
+
+              <p class="section-label mt-4 mb-2 !normal-case !tracking-wide">Modelos OpenAI</p>
               <div class="flex flex-wrap gap-2">
-                {#each health.models.slice(0, 16) as m}
+                {#each ((health?.provider === "openai" || health?.provider === "openai_oauth") && health.models.length ? health.models : RECOMMENDED_OPENAI_MODELS).slice(0, 12) as m}
                   <button
                     type="button"
-                    class="rounded-full border px-3 py-1.5 text-xs transition {settings.ollama_model ===
-                    m
+                    class="rounded-full border px-3 py-1.5 text-xs transition {settings.openai_model === m
                       ? 'border-purple-400/50 bg-purple-500/20 text-[var(--color-purple-bright)] shadow-[0_0_16px_rgba(168,85,247,0.25)]'
                       : 'border-[var(--color-border)] bg-black/30 text-[var(--color-muted)] hover:border-purple-400/40 hover:text-[var(--color-purple-bright)]'}"
-                    onclick={() => selectModel(m)}
+                    onclick={() => selectOpenAiModel(m)}
                   >
                     {m}
                   </button>
                 {/each}
               </div>
-            {:else if health && !health.ok}
-              <p
-                class="mt-4 rounded-xl border border-rose-500/20 bg-rose-500/10 px-3 py-2 text-xs text-rose-200/90"
-              >
-                Ollama no responde en esta URL. Arranca
-                <code class="text-rose-100">ollama serve</code>
-                o revisa la dirección.
-              </p>
-            {/if}
+            </div>
+
+            <div class="mt-4 rounded-2xl border border-[var(--color-border)] bg-black/20 p-4">
+              <p class="section-label mb-3">Ollama local / túnel</p>
+              <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <Input label="URL de Ollama" bind:value={settings.ollama_url} />
+                <Input label="Modelo" bind:value={settings.ollama_model} placeholder="qwen3.5:4b" />
+              </div>
+              {#if health?.provider !== "openai" && health?.provider !== "openai_oauth" && health?.models?.length}
+                <p class="mt-3 text-xs text-[var(--color-muted)]">La lectura de tickets e imágenes usa automáticamente <strong class="text-purple-200">llama3.2-vision</strong>; el campo “Modelo” corresponde al asistente de texto.</p>
+                <p class="section-label mt-4 mb-2 !normal-case !tracking-wide">Modelos detectados</p>
+                <div class="flex flex-wrap gap-2">
+                  {#each health.models.slice(0, 16) as m}
+                    <button
+                      type="button"
+                      class="rounded-full border px-3 py-1.5 text-xs transition {settings.ollama_model ===
+                      m
+                        ? 'border-purple-400/50 bg-purple-500/20 text-[var(--color-purple-bright)] shadow-[0_0_16px_rgba(168,85,247,0.25)]'
+                        : 'border-[var(--color-border)] bg-black/30 text-[var(--color-muted)] hover:border-purple-400/40 hover:text-[var(--color-purple-bright)]'}"
+                      onclick={() => selectModel(m)}
+                    >
+                      {m}
+                    </button>
+                  {/each}
+                </div>
+              {:else if health && !health.ok && health.provider !== "openai" && health.provider !== "openai_oauth"}
+                <p
+                  class="mt-4 rounded-xl border border-rose-500/20 bg-rose-500/10 px-3 py-2 text-xs text-rose-200/90"
+                >
+                  {health.error || "Ollama no responde en esta URL."} Arranca
+                  <code class="text-rose-100">ollama serve</code>
+                  o revisa la dirección.
+                </p>
+              {/if}
+            </div>
           </div>
         </Card>
       {:else if activeSection === "orca" && $isAdmin}

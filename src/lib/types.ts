@@ -614,10 +614,39 @@ export type CompanyFinancialSummary = {
   cash_expense_cents: number;
 };
 
+export type AiProvider = "auto" | "openai_oauth" | "openai" | "ollama";
+
+export type AiHealth = {
+  ok: boolean;
+  models: string[];
+  provider?: "openai_oauth" | "openai" | "ollama" | "unconfigured";
+  configured?: boolean;
+  active_model?: string;
+  openai_key_configured?: boolean;
+  openai_oauth_connected?: boolean;
+  openai_oauth_email?: string;
+  error?: string;
+};
+
+export type OpenAiOAuthStatus = {
+  connected: boolean;
+  account_email: string;
+  has_direct_plan_scope: boolean;
+  expires_at: number | null;
+  redirect_uri: string;
+  client_id_configured: boolean;
+  mode: "registered" | "dynamic" | "needs_client_id";
+  encryption_key_configured: boolean;
+};
+
 export type Settings = {
   shop_name: string;
   ollama_model: string;
   ollama_url: string;
+  ai_provider?: AiProvider;
+  openai_model?: string;
+  openai_base_url?: string;
+  openai_oauth_client_id?: string;
   default_vat: VatRate;
   /** Minutes without interaction before locking; 0 disables auto-lock. */
   idle_timeout_minutes: number;

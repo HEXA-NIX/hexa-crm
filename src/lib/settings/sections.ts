@@ -77,8 +77,8 @@ export const AJUSTES_SECTIONS: readonly AjustesSectionDef[] = [
   {
     id: "ia",
     label: "Asistente IA",
-    title: "Ollama",
-    hint: "URL y modelo del asistente local. Solo administradores.",
+    title: "OpenAI y Ollama",
+    hint: "Proveedor, modelo y conexión del asistente IA. Solo administradores.",
     adminOnly: true,
     hasSave: true,
   },

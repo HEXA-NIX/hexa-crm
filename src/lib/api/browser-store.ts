@@ -4,6 +4,7 @@
  */
 import type {
   AiChatResult,
+  AiHealth,
   AiMessage,
   AuthUser,
   CashInput,
@@ -242,6 +243,10 @@ function defaultSettings(): Settings {
     shop_name: "Mi Tienda",
     ollama_model: "qwen3.5:4b",
     ollama_url: "http://127.0.0.1:11434",
+    ai_provider: "auto",
+    openai_model: "gpt-5.4-mini",
+    openai_base_url: "https://api.openai.com/v1",
+    openai_oauth_client_id: "",
     default_vat: 21,
     idle_timeout_minutes: 15,
     last_backup_at: null,
@@ -2674,8 +2679,17 @@ Responde en español, breve y práctico. Precios en EUR con IVA incluido.
 Contexto actual (JSON compacto): ${JSON.stringify(context)}
 No inventes datos fuera del contexto. Si falta info, dilo.`;
 
+    const ollamaUrl = (s.settings.ollama_url ?? "").trim();
+    if (!ollamaUrl) {
+      return {
+        reply: "No hay URL de Ollama configurada. En el modo local del navegador configura Ollama en Ajustes → Asistente IA.",
+        model: s.settings.ollama_model,
+        offline: true,
+      };
+    }
+
     try {
-      const baseUrl = s.settings.ollama_url.replace(/\/$/, "");
+      const baseUrl = ollamaUrl.replace(/\/$/, "");
       // think:false required for qwen3.5 / reasoning models (empty content otherwise).
       const res = await fetch(`${baseUrl}/api/chat`, {
         method: "POST",
@@ -2717,16 +2731,53 @@ No inventes datos fuera del contexto. Si falta info, dilo.`;
     }
   },
 
-  ollama_health(token?: string | null): Promise<{ ok: boolean; models: string[] }> {
+  ollama_health(token?: string | null): Promise<AiHealth> {
     const s = load();
     auth(s, token);
-    return fetch(`${s.settings.ollama_url}/api/tags`)
+    const baseUrl = (s.settings.ollama_url ?? "").trim().replace(/\/$/, "");
+    if (!baseUrl) {
+      return Promise.resolve({
+        ok: false,
+        models: [],
+        provider: "ollama",
+        configured: false,
+        active_model: s.settings.ollama_model,
+        openai_key_configured: false,
+        error: "Configura Ollama local en Ajustes → Asistente IA (el navegador no guarda claves de OpenAI).",
+      });
+    }
+    return fetch(`${baseUrl}/api/tags`)
       .then(async (res) => {
-        if (!res.ok) return { ok: false, models: [] as string[] };
+        if (!res.ok) {
+          return {
+            ok: false,
+            models: [] as string[],
+            provider: "ollama" as const,
+            configured: true,
+            active_model: s.settings.ollama_model,
+            openai_key_configured: false,
+            error: `Ollama respondió con HTTP ${res.status}`,
+          };
+        }
         const data = (await res.json()) as { models?: { name: string }[] };
-        return { ok: true, models: (data.models ?? []).map((m) => m.name) };
+        return {
+          ok: true,
+          models: (data.models ?? []).map((m) => m.name),
+          provider: "ollama" as const,
+          configured: true,
+          active_model: s.settings.ollama_model,
+          openai_key_configured: false,
+        };
       })
-      .catch(() => ({ ok: false, models: [] as string[] }));
+      .catch(() => ({
+        ok: false,
+        models: [] as string[],
+        provider: "ollama" as const,
+        configured: true,
+        active_model: s.settings.ollama_model,
+        openai_key_configured: false,
+        error: "Ollama offline — revisa Ajustes / ollama serve",
+      }));
   },
 
   async reset_demo(token?: string | null): Promise<void> {

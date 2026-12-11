@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AiChatResult,
+  AiHealth,
   AiMessage,
   Budget,
   BudgetInput,
@@ -29,6 +30,7 @@ import type {
   InvoicePayment,
   InvoicePaymentInput,
   Model303Draft,
+  OpenAiOAuthStatus,
   DashboardStats,
   InventoryMovement,
   LoginResult,
@@ -424,7 +426,67 @@ export const api = {
   uploadProjectFile: (input: StorageUploadInput, folderId = "") =>
     uploadGoogleDriveFile(input, folderId),
   aiChat: (messages: AiMessage[]) => call<AiChatResult>("ai_chat", { messages }),
-  ollamaHealth: () => call<{ ok: boolean; models: string[] }>("ollama_health"),
+  ollamaHealth: () => call<AiHealth>("ollama_health"),
+  openaiOAuthStatus: async (): Promise<OpenAiOAuthStatus> => {
+    if (!isTauri() && WEB_DATA_MODE === "local") {
+      const origin = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1";
+      return {
+        connected: false,
+        account_email: "",
+        has_direct_plan_scope: false,
+        expires_at: null,
+        redirect_uri: `${origin}/api/ai/openai/callback`,
+        client_id_configured: false,
+        mode: "dynamic",
+        encryption_key_configured: false,
+      };
+    }
+    const token = getToken();
+    if (!token) throw new Error("Sesión no iniciada");
+    const response = await fetch("/api/ai/openai/status", {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+    });
+    const data = (await response.json().catch(() => ({}))) as OpenAiOAuthStatus & { error?: string };
+    if (!response.ok) throw new Error(data.error || "No se pudo consultar el estado OAuth de ChatGPT");
+    return data;
+  },
+  openaiOAuthConnect: async (): Promise<{ authorization_url: string; redirect_uri: string; mode: string }> => {
+    if (isTauri() || WEB_DATA_MODE === "local") {
+      throw new Error("El inicio de sesión OAuth con ChatGPT requiere el servidor web / Cloudflare");
+    }
+    const token = getToken();
+    if (!token) throw new Error("Sesión no iniciada");
+    const response = await fetch("/api/ai/openai/connect", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = (await response.json().catch(() => ({}))) as {
+      authorization_url?: string;
+      redirect_uri?: string;
+      mode?: string;
+      error?: string;
+    };
+    if (!response.ok || !data.authorization_url) {
+      throw new Error(data.error || "No se pudo iniciar OAuth con ChatGPT");
+    }
+    return {
+      authorization_url: data.authorization_url,
+      redirect_uri: data.redirect_uri ?? "",
+      mode: data.mode ?? "dynamic",
+    };
+  },
+  openaiOAuthDisconnect: async (): Promise<void> => {
+    if (isTauri() || WEB_DATA_MODE === "local") return;
+    const token = getToken();
+    if (!token) throw new Error("Sesión no iniciada");
+    const response = await fetch("/api/ai/openai/disconnect", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = (await response.json().catch(() => ({}))) as { error?: string };
+    if (!response.ok) throw new Error(data.error || "No se pudo desconectar ChatGPT");
+  },
   resetDemo: () => remoteOperatorConfig ? remoteWriteUnavailable() : call<void>("reset_demo"),
   exportBackup: () => call<unknown>("export_backup"),
   preMigrationBackup: (reason: string) =>

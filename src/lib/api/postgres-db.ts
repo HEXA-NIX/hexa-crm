@@ -11,7 +11,30 @@ import {
 } from "../auth/password-policy";
 import { sha256HexSync, validatePin } from "../auth/pin";
 import { createVerifactuRecord, verifyVerifactuChain } from "../verifactu/records";
-import { extractOllamaReply, ollamaChatBody } from "../ai/ollama-reply";
+import {
+  decryptOAuthPayload,
+  encryptOAuthPayload,
+} from "../ai/oauth-crypto";
+import {
+  createOpenAiAuthorization,
+  exchangeOpenAiCode,
+  hasDirectPlanScope,
+  OPENAI_OAUTH_DYNAMIC_CLIENT_ID,
+  refreshOpenAiToken,
+  resolveOpenAiOAuthClient,
+  revokeOpenAiToken,
+  type OpenAiOAuthCredential,
+} from "../ai/openai-oauth";
+import {
+  buildCrmSystemPrompt,
+  checkAiHealth,
+  DEFAULT_OPENAI_BASE_URL,
+  DEFAULT_OPENAI_MODEL,
+  normalizeAiProvider,
+  runAiChat,
+  sanitizeAiBaseUrl,
+  type AiProviderConfig,
+} from "../ai/provider";
 import { transcribeAudio } from "../ai/transcription.server";
 import { isVatRate, lineBreakdown, type VatRate } from "../vat";
 import {
@@ -26,6 +49,7 @@ import {
 } from "../plugins/secret-vault";
 import type {
   AiChatResult,
+  AiHealth,
   AiMessage,
   Budget,
   BudgetInput,
@@ -56,6 +80,7 @@ import type {
   Payroll,
   PayrollInput,
   Model303Draft,
+  OpenAiOAuthStatus,
   DashboardStats,
   InventoryMovement,
   LoginResult,
@@ -715,6 +740,34 @@ export async function initDb() {
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
+    );
+  `;
+  await sql`
+    CREATE TABLE IF NOT EXISTS openai_oauth_states (
+      state TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      code_verifier TEXT NOT NULL,
+      nonce TEXT NOT NULL,
+      redirect_uri TEXT NOT NULL,
+      client_id TEXT NOT NULL,
+      ext_agent_host_id TEXT NOT NULL DEFAULT '',
+      expires_at TIMESTAMPTZ NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `;
+  await sql`CREATE INDEX IF NOT EXISTS idx_openai_oauth_states_expiry ON openai_oauth_states(expires_at)`;
+  await sql`
+    CREATE TABLE IF NOT EXISTS openai_oauth_connections (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      client_id TEXT NOT NULL,
+      ext_agent_host_id TEXT NOT NULL DEFAULT '',
+      account_email TEXT NOT NULL DEFAULT '',
+      account_sub TEXT NOT NULL DEFAULT '',
+      granted_scopes TEXT NOT NULL DEFAULT '',
+      token_ciphertext TEXT NOT NULL,
+      expires_at BIGINT NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
   `;
 
@@ -4808,6 +4861,10 @@ export const postgresApi = {
       shop_name: String(companyRows[0]?.trade_name || settingValue(rows, companyId, "shop_name", "Mi Tienda")),
       ollama_model: settingValue(rows, companyId, "ollama_model", "qwen3.5:4b"),
       ollama_url: settingValue(rows, companyId, "ollama_url", "http://127.0.0.1:11434"),
+      ai_provider: normalizeAiProvider(settingValue(rows, companyId, "ai_provider", "auto")),
+      openai_model: settingValue(rows, companyId, "openai_model", process.env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL),
+      openai_base_url: settingValue(rows, companyId, "openai_base_url", process.env.OPENAI_BASE_URL || DEFAULT_OPENAI_BASE_URL),
+      openai_oauth_client_id: settingValue(rows, companyId, "openai_oauth_client_id", process.env.OPENAI_OAUTH_CLIENT_ID || "").trim(),
       default_vat: (() => {
         const n = Number(settingValue(rows, companyId, "default_vat", "21"));
         return isVatRate(n) ? n : 21;
@@ -4848,6 +4905,10 @@ export const postgresApi = {
       "shop_name",
       "ollama_model",
       "ollama_url",
+      "ai_provider",
+      "openai_model",
+      "openai_base_url",
+      "openai_oauth_client_id",
       "default_vat",
       "idle_timeout_minutes",
       "last_backup_at",
@@ -4863,9 +4924,29 @@ export const postgresApi = {
         ) {
           throw new Error("El bloqueo automático debe estar entre 0 y 480 minutos");
         }
-        const storedValue = key === "monthly_economic_goals" || key === "company_financing"
+        if (key === "ai_provider") {
+          const normalized = String(value ?? "").trim().toLowerCase();
+          if (
+            normalized !== "auto" &&
+            normalized !== "openai_oauth" &&
+            normalized !== "openai" &&
+            normalized !== "ollama"
+          ) {
+            throw new Error("Proveedor de IA no válido");
+          }
+        }
+        let storedValue = key === "monthly_economic_goals" || key === "company_financing"
           ? JSON.stringify(value)
           : value == null ? "" : value.toString();
+        if (key === "openai_base_url" && storedValue.trim()) {
+          storedValue = sanitizeAiBaseUrl(storedValue, DEFAULT_OPENAI_BASE_URL);
+        } else if (key === "ollama_url" && storedValue.trim()) {
+          storedValue = sanitizeAiBaseUrl(storedValue, "", { allowHttp: true });
+        } else if (key === "ai_provider") {
+          storedValue = storedValue.trim().toLowerCase();
+        } else if (key === "openai_oauth_client_id") {
+          storedValue = storedValue.trim();
+        }
         if (key === "shop_name") {
           await sql`UPDATE companies SET trade_name = ${String(value ?? "").trim()} WHERE id = ${companyId} AND active = TRUE`;
         }
@@ -4879,109 +4960,288 @@ export const postgresApi = {
     return this.get_settings(token);
   },
 
-  async ai_chat(messages: AiMessage[], token: string | null): Promise<AiChatResult> {
-    const me = await requireSession(token);
-    const settings = await this.get_settings(token);
-    const cid = await resolveActiveCompanyId(token, me.id);
-
-    const todayStr = new Date().toISOString().slice(0, 10);
-
-    // Contexto compacto de negocio
-    const stats = await this.dashboard_stats(token);
-    const lowStockProds = await sql`
-      SELECT name, stock, price_cents
-      FROM products
-      WHERE active = TRUE AND company_id = ${cid}
-      ORDER BY stock ASC
-      LIMIT 10
-    `;
-
-    const context = {
-      tienda: settings.shop_name,
-      fecha_hoy: todayStr,
-      ventas_hoy_eur: (stats.sales_today_cents / 100).toFixed(2),
-      tickets_hoy: stats.sales_today_count,
-      ventas_ayer_eur: ((stats.sales_yesterday_cents ?? 0) / 100).toFixed(2),
-      ventas_mes_eur: (stats.sales_month_cents / 100).toFixed(2),
-      tickets_mes: stats.sales_month_count,
-      caja_eur: (stats.cash_balance_cents / 100).toFixed(2),
-      iva_mes_eur: (stats.vat_month_cents / 100).toFixed(2),
-      productos_bajo_stock: lowStockProds.map(
-        (p) => `${p.name} (${p.stock} uds - ${(p.price_cents / 100).toFixed(2)}€)`,
-      ),
+  async get_user_openai_oauth_state(userId: number) {
+    const empty = {
+      connected: false,
+      access_token: "",
+      refresh_token: "",
+      account_email: "",
+      has_direct_plan_scope: false,
+      expires_at: null as number | null,
+      client_id: "",
+      ext_agent_host_id: "",
+      error: "",
     };
-
-    const systemPrompt = `Te llamas Lucía y eres la asistente virtual inteligente de la tienda "${settings.shop_name}" en España. 
-Responde siempre en español, de manera concisa, técnica y con un tono profesional pero cercano y de chica.
-Tus habilidades en este CRM incluyen:
-- Gestionar y supervisar el inventario (alertar sobre existencias bajas).
-- Analizar estadísticas de ventas del día, comparativa con el ayer y consolidados mensuales.
-- Controlar movimientos de efectivo e ingresos de caja.
-- Calcular desgloses de impuestos e IVA (0%, 4%, 10%, 21% de España).
-- Apoyar en operaciones de ventas y facturación de mostrador.
-Precios en EUR con IVA incluido. Contexto de negocio actual (JSON compacto): ${JSON.stringify(context)}.
-No inventes datos fuera de este contexto. Si falta información, indícalo educadamente.`;
-
-    const payloadMsgs = [
-      { role: "system", content: systemPrompt },
-      ...messages.map((m) => ({ role: m.role, content: m.content })),
-    ];
-
-    const url = `${settings.ollama_url.replace(/\/$/, "")}/api/chat`;
-    try {
-      const response = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(ollamaChatBody(settings.ollama_model, payloadMsgs, { num_predict: 96 })),
-      });
-
-      if (!response.ok) {
-        const body = await response.text().catch(() => "");
-        return {
-          reply: `Error de conexión con Ollama (HTTP ${response.status})${body ? `: ${body.slice(0, 160)}` : ""}.`,
-          model: settings.ollama_model,
-          offline: true,
-        };
-      }
-
-      const data = await response.json();
-      if (data.error) {
-        return {
-          reply: `Error de Ollama: ${data.error}`,
-          model: settings.ollama_model,
-          offline: true,
-        };
-      }
+    const rows = await sql`
+      SELECT user_id, client_id, ext_agent_host_id, account_email, account_sub, granted_scopes, token_ciphertext, expires_at
+      FROM openai_oauth_connections
+      WHERE user_id = ${userId}
+      LIMIT 1
+    `;
+    const row = rows[0];
+    if (!row) return empty;
+    const masterKey = (
+      process.env.OPENAI_OAUTH_ENCRYPTION_KEY ||
+      process.env.HEXA_MASTER_ENCRYPTION_KEY ||
+      process.env.STRIPE_ENCRYPTION_KEY ||
+      process.env.MASTER_ENCRYPTION_KEY ||
+      ""
+    ).trim();
+    const baseMeta = {
+      connected: true,
+      access_token: "",
+      refresh_token: "",
+      account_email: String(row.account_email ?? ""),
+      has_direct_plan_scope: hasDirectPlanScope(String(row.granted_scopes ?? "")),
+      expires_at: Number(row.expires_at ?? 0) || null,
+      client_id: String(row.client_id ?? ""),
+      ext_agent_host_id: String(row.ext_agent_host_id ?? ""),
+      error: "",
+    };
+    if (!masterKey) {
       return {
-        reply: extractOllamaReply(data.message),
-        model: data.model || settings.ollama_model,
-        offline: false,
+        ...baseMeta,
+        error: "Falta el secreto HEXA_MASTER_ENCRYPTION_KEY (o OPENAI_OAUTH_ENCRYPTION_KEY) en el servidor.",
       };
-    } catch {
+    }
+    try {
+      const rawJson = await decryptOAuthPayload(String(row.token_ciphertext ?? ""), masterKey);
+      const parsed = JSON.parse(rawJson) as OpenAiOAuthCredential;
+      const refreshed = await refreshOpenAiToken({
+        credential: parsed,
+        clientSecret: process.env.OPENAI_OAUTH_CLIENT_SECRET,
+      });
+      if (refreshed.access_token !== parsed.access_token || refreshed.expires_at !== parsed.expires_at) {
+        const nextCipher = await encryptOAuthPayload(JSON.stringify(refreshed), masterKey);
+        await sql`
+          UPDATE openai_oauth_connections
+          SET token_ciphertext = ${nextCipher},
+              granted_scopes = ${refreshed.scope},
+              expires_at = ${refreshed.expires_at},
+              updated_at = NOW()
+          WHERE user_id = ${userId}
+        `;
+      }
       return {
-        reply: "No se puede conectar con el servicio local de Ollama. Asegúrate de tener Ollama activo y el modelo correspondiente descargado.",
-        model: settings.ollama_model,
-        offline: true,
+        connected: true,
+        access_token: refreshed.access_token,
+        refresh_token: refreshed.refresh_token,
+        account_email: refreshed.account_email || baseMeta.account_email,
+        has_direct_plan_scope: hasDirectPlanScope(refreshed.scope || String(row.granted_scopes ?? "")),
+        expires_at: refreshed.expires_at,
+        client_id: refreshed.client_id || baseMeta.client_id,
+        ext_agent_host_id: baseMeta.ext_agent_host_id,
+        error: "",
+      };
+    } catch (cause) {
+      return {
+        ...baseMeta,
+        error: cause instanceof Error ? cause.message : "La sesión OAuth de ChatGPT no es válida.",
       };
     }
   },
 
-  async ollama_health(token: string | null): Promise<{ ok: boolean; models: string[] }> {
-    await requireSession(token);
-    const settings = await this.get_settings(token);
-    const url = `${settings.ollama_url.replace(/\/$/, "")}/api/tags`;
+  async openai_oauth_status(requestUrl: URL, token: string | null): Promise<OpenAiOAuthStatus> {
+    const user = await requireSession(token);
+    const [settings, oauth] = await Promise.all([
+      this.get_settings(token),
+      this.get_user_openai_oauth_state(user.id),
+    ]);
+    const configuredClientId = (settings.openai_oauth_client_id || process.env.OPENAI_OAUTH_CLIENT_ID || "").trim();
+    const persistedIssued =
+      oauth.client_id && oauth.client_id !== OPENAI_OAUTH_DYNAMIC_CLIENT_ID ? oauth.client_id : null;
+    const resolution = resolveOpenAiOAuthClient(requestUrl, configuredClientId, persistedIssued);
+    const masterKey = (
+      process.env.OPENAI_OAUTH_ENCRYPTION_KEY ||
+      process.env.HEXA_MASTER_ENCRYPTION_KEY ||
+      process.env.STRIPE_ENCRYPTION_KEY ||
+      process.env.MASTER_ENCRYPTION_KEY ||
+      ""
+    ).trim();
+    return {
+      connected: oauth.connected && !oauth.error && Boolean(oauth.access_token),
+      account_email: oauth.account_email,
+      has_direct_plan_scope: oauth.has_direct_plan_scope,
+      expires_at: oauth.expires_at,
+      redirect_uri: resolution.redirectUri,
+      client_id_configured: Boolean(configuredClientId),
+      mode: resolution.mode,
+      encryption_key_configured: Boolean(masterKey),
+    };
+  },
 
-    try {
-      const res = await fetch(url);
-      if (res.ok) {
-        const data = await res.json();
-        const models = data.models?.map((m: any) => m.name) || [];
-        return { ok: true, models };
-      }
-      return { ok: false, models: [] };
-    } catch {
-      return { ok: false, models: [] };
+  async openai_oauth_connect(requestUrl: URL, token: string | null) {
+    const user = await requireSession(token);
+    const masterKey = (
+      process.env.OPENAI_OAUTH_ENCRYPTION_KEY ||
+      process.env.HEXA_MASTER_ENCRYPTION_KEY ||
+      process.env.STRIPE_ENCRYPTION_KEY ||
+      process.env.MASTER_ENCRYPTION_KEY ||
+      ""
+    ).trim();
+    if (!masterKey) {
+      throw new Error(
+        "Falta el secreto HEXA_MASTER_ENCRYPTION_KEY (o OPENAI_OAUTH_ENCRYPTION_KEY) en el servidor para cifrar los tokens OAuth.",
+      );
     }
+    const companyId = await resolveActiveCompanyId(token, user.id);
+    const [settings, existing] = await Promise.all([
+      this.get_settings(token),
+      this.get_user_openai_oauth_state(user.id),
+    ]);
+    const configuredClientId = (settings.openai_oauth_client_id || process.env.OPENAI_OAUTH_CLIENT_ID || "").trim();
+    const persistedIssued =
+      existing.client_id && existing.client_id !== OPENAI_OAUTH_DYNAMIC_CLIENT_ID
+        ? existing.client_id
+        : null;
+    const authData = await createOpenAiAuthorization({
+      requestUrl,
+      configuredClientId,
+      persistedIssuedClientId: persistedIssued,
+      existingHostId: existing.ext_agent_host_id || null,
+    });
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    await sql`DELETE FROM openai_oauth_states WHERE expires_at <= NOW()`;
+    await sql`
+      INSERT INTO openai_oauth_states
+        (state, user_id, company_id, code_verifier, nonce, redirect_uri, client_id, ext_agent_host_id, expires_at)
+      VALUES
+        (${authData.state}, ${user.id}, ${companyId}, ${authData.code_verifier}, ${authData.nonce}, ${authData.redirect_uri}, ${authData.client_id}, ${authData.ext_agent_host_id}, ${expiresAt})
+    `;
+    return {
+      authorization_url: authData.authorization_url,
+      redirect_uri: authData.redirect_uri,
+      mode: authData.mode,
+    };
+  },
+
+  async openai_oauth_callback(url: URL): Promise<{ ok: boolean; message: string; status: number }> {
+    const state = url.searchParams.get("state") ?? "";
+    if (!state) return { ok: false, message: "Estado OAuth inválido", status: 400 };
+    const rows = await sql`
+      DELETE FROM openai_oauth_states
+      WHERE state = ${state}
+      RETURNING user_id, code_verifier, redirect_uri, client_id, ext_agent_host_id, expires_at
+    `;
+    const stateRow = rows[0];
+    if (!stateRow) return { ok: false, message: "Estado OAuth inválido o ya consumido", status: 400 };
+    if (Date.parse(String(stateRow.expires_at)) <= Date.now()) {
+      return { ok: false, message: "La autorización OAuth caducó. Inténtalo de nuevo.", status: 400 };
+    }
+    const oauthErr = url.searchParams.get("error");
+    if (oauthErr) {
+      return { ok: false, message: url.searchParams.get("error_description") || oauthErr, status: 400 };
+    }
+    const code = url.searchParams.get("code");
+    if (!code) return { ok: false, message: "Falta el código de autorización", status: 400 };
+    const masterKey = (
+      process.env.OPENAI_OAUTH_ENCRYPTION_KEY ||
+      process.env.HEXA_MASTER_ENCRYPTION_KEY ||
+      process.env.STRIPE_ENCRYPTION_KEY ||
+      process.env.MASTER_ENCRYPTION_KEY ||
+      ""
+    ).trim();
+    if (!masterKey) {
+      return { ok: false, message: "Falta HEXA_MASTER_ENCRYPTION_KEY en el servidor.", status: 503 };
+    }
+    try {
+      const issuedClientId = url.searchParams.get("client_id")?.trim() || String(stateRow.client_id);
+      const credential = await exchangeOpenAiCode({
+        code,
+        redirectUri: String(stateRow.redirect_uri),
+        codeVerifier: String(stateRow.code_verifier),
+        clientId: issuedClientId,
+        clientSecret: process.env.OPENAI_OAUTH_CLIENT_SECRET,
+      });
+      const cipher = await encryptOAuthPayload(JSON.stringify(credential), masterKey);
+      await sql`
+        INSERT INTO openai_oauth_connections
+          (user_id, client_id, ext_agent_host_id, account_email, account_sub, granted_scopes, token_ciphertext, expires_at, updated_at)
+        VALUES
+          (${Number(stateRow.user_id)}, ${credential.client_id}, ${String(stateRow.ext_agent_host_id ?? "")}, ${credential.account_email ?? ""}, ${credential.account_sub ?? ""}, ${credential.scope}, ${cipher}, ${credential.expires_at}, NOW())
+        ON CONFLICT (user_id) DO UPDATE SET
+          client_id = EXCLUDED.client_id,
+          ext_agent_host_id = EXCLUDED.ext_agent_host_id,
+          account_email = EXCLUDED.account_email,
+          account_sub = EXCLUDED.account_sub,
+          granted_scopes = EXCLUDED.granted_scopes,
+          token_ciphertext = EXCLUDED.token_ciphertext,
+          expires_at = EXCLUDED.expires_at,
+          updated_at = NOW()
+      `;
+      return { ok: true, message: "ChatGPT conectado", status: 200 };
+    } catch (cause) {
+      return {
+        ok: false,
+        message: cause instanceof Error ? cause.message : "No se pudo completar OAuth con ChatGPT",
+        status: 500,
+      };
+    }
+  },
+
+  async openai_oauth_disconnect(token: string | null) {
+    const user = await requireSession(token);
+    const oauth = await this.get_user_openai_oauth_state(user.id);
+    const revokeTarget = oauth.refresh_token || oauth.access_token;
+    if (revokeTarget && oauth.client_id) {
+      await revokeOpenAiToken({
+        token: revokeTarget,
+        clientId: oauth.client_id,
+        clientSecret: process.env.OPENAI_OAUTH_CLIENT_SECRET,
+      });
+    }
+    await sql`DELETE FROM openai_oauth_connections WHERE user_id = ${user.id}`;
+    return { connected: false };
+  },
+
+  async ai_chat(messages: AiMessage[], token: string | null): Promise<AiChatResult> {
+    const me = await requireSession(token);
+    const [settings, stats, products, sales, oauth] = await Promise.all([
+      this.get_settings(token),
+      this.dashboard_stats(token),
+      this.list_products(true, token),
+      this.list_sales(token),
+      this.get_user_openai_oauth_state(me.id),
+    ]);
+    const aiConfig: AiProviderConfig = {
+      aiProvider: settings.ai_provider ?? "auto",
+      openaiOAuthAccessToken: oauth.access_token || null,
+      openaiOAuthEmail: oauth.account_email || null,
+      openaiOAuthConnected: oauth.connected && !oauth.error && Boolean(oauth.access_token),
+      openaiOAuthError: oauth.error || null,
+      openaiApiKey: process.env.OPENAI_API_KEY,
+      openaiBaseUrl: settings.openai_base_url || process.env.OPENAI_BASE_URL || DEFAULT_OPENAI_BASE_URL,
+      openaiModel: settings.openai_model || process.env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL,
+      ollamaUrl: settings.ollama_url,
+      ollamaModel: settings.ollama_model,
+    };
+    const systemPrompt = buildCrmSystemPrompt({
+      shopName: settings.shop_name,
+      stats,
+      products,
+      sales,
+    });
+    return runAiChat(aiConfig, systemPrompt, messages);
+  },
+
+  async ollama_health(token: string | null): Promise<AiHealth> {
+    const me = await requireSession(token);
+    const [settings, oauth] = await Promise.all([
+      this.get_settings(token),
+      this.get_user_openai_oauth_state(me.id),
+    ]);
+    return checkAiHealth({
+      aiProvider: settings.ai_provider ?? "auto",
+      openaiOAuthAccessToken: oauth.access_token || null,
+      openaiOAuthEmail: oauth.account_email || null,
+      openaiOAuthConnected: oauth.connected && !oauth.error && Boolean(oauth.access_token),
+      openaiOAuthError: oauth.error || null,
+      openaiApiKey: process.env.OPENAI_API_KEY,
+      openaiBaseUrl: settings.openai_base_url || process.env.OPENAI_BASE_URL || DEFAULT_OPENAI_BASE_URL,
+      openaiModel: settings.openai_model || process.env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL,
+      ollamaUrl: settings.ollama_url,
+      ollamaModel: settings.ollama_model,
+    });
   },
 
   async reset_demo(token: string | null): Promise<void> {

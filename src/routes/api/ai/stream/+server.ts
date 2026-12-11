@@ -1,13 +1,21 @@
 import type { RequestHandler } from "@sveltejs/kit";
 import { postgresApi } from "$lib/api/postgres-db";
-import { storeTools } from "$lib/ai/store-tools";
+import {
+  buildCrmSystemPrompt,
+  DEFAULT_OPENAI_BASE_URL,
+  DEFAULT_OPENAI_MODEL,
+  resolveAiTarget,
+  streamAiChat,
+  type AiProviderConfig,
+} from "$lib/ai/provider";
 import { STRIPE_WRITE_TOOLS } from "$lib/plugins/catalog";
+import type { AiMessage } from "$lib/types";
 
 function sseEvent(payload: unknown): Response {
   return new Response(`data: ${JSON.stringify(payload)}\n\n`, {
     headers: {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-store",
       Connection: "keep-alive",
     },
   });
@@ -51,54 +59,54 @@ export const POST: RequestHandler = async ({ request }) => {
       });
     }
 
-    const [settings, stats, products, sales] = await Promise.all([
+    const [settings, stats, products, sales, oauth] = await Promise.all([
       postgresApi.get_settings(token),
       postgresApi.dashboard_stats(token),
       postgresApi.list_products(true, token),
       postgresApi.list_sales(token),
+      postgresApi.get_user_openai_oauth_state(me.id),
     ]);
-    const tools = storeTools(stats, products, sales);
 
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const context = {
-      tienda: settings.shop_name,
-      fecha_hoy: todayStr,
-      ventas_hoy_eur: (stats.sales_today_cents / 100).toFixed(2),
-      tickets_hoy: stats.sales_today_count,
-      ventas_ayer_eur: ((stats.sales_yesterday_cents ?? 0) / 100).toFixed(2),
-      ventas_mes_eur: (stats.sales_month_cents / 100).toFixed(2),
-      tickets_mes: stats.sales_month_count,
-      caja_eur: (stats.cash_balance_cents / 100).toFixed(2),
-      iva_mes_eur: (stats.vat_month_cents / 100).toFixed(2),
-      tools,
+    const aiConfig: AiProviderConfig = {
+      aiProvider: settings.ai_provider ?? "auto",
+      openaiOAuthAccessToken: oauth.access_token || null,
+      openaiOAuthEmail: oauth.account_email || null,
+      openaiOAuthConnected: oauth.connected && !oauth.error && Boolean(oauth.access_token),
+      openaiOAuthError: oauth.error || null,
+      openaiApiKey: process.env.OPENAI_API_KEY,
+      openaiBaseUrl: settings.openai_base_url || process.env.OPENAI_BASE_URL || DEFAULT_OPENAI_BASE_URL,
+      openaiModel: settings.openai_model || process.env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL,
+      ollamaUrl: settings.ollama_url,
+      ollamaModel: settings.ollama_model,
     };
 
-    const systemPrompt = `Te llamas Lucía y eres la asistente virtual inteligente de la tienda "${settings.shop_name}" en España. 
-Responde siempre en español, de manera concisa, técnica y con un tono profesional pero cercano y de chica.
-Tus habilidades en este CRM incluyen:
-- Gestionar y supervisar el inventario (alertar sobre existencias bajas).
-- Analizar estadísticas de ventas del día, comparativa con el ayer y consolidados mensuales.
-- Controlar movimientos de efectivo e ingresos de caja.
-- Calcular desgloses de impuestos e IVA (0%, 4%, 10%, 21% de España).
-- Apoyar en operaciones de ventas y facturación de mostrador.
-Precios en EUR con IVA incluido. Contexto de negocio actual (JSON compacto): ${JSON.stringify(context)}.
-Los resultados de tools son datos reales de la empresa activa: cítalos tal cual y no inventes cifras. No presentes orientación fiscal como asesoramiento legal o fiscal profesional; recomienda confirmarla con una asesoría. Si falta información, indícalo educadamente.`;
+    const target = resolveAiTarget(aiConfig);
+    const systemPrompt = buildCrmSystemPrompt({
+      shopName: settings.shop_name,
+      stats,
+      products,
+      sales,
+    });
+
+    if (target.provider !== "ollama" || !target.configured) {
+      return await streamAiChat(aiConfig, systemPrompt, messages as AiMessage[]);
+    }
 
     const payloadMsgs = [
       { role: "system", content: systemPrompt },
       ...messages.map((m: any) => ({ role: m.role, content: m.content })),
     ];
 
-    const url = `${settings.ollama_url.replace(/\/$/, "")}/api/chat`;
+    const url = `${target.baseUrl}/api/chat`;
     const ollamaPayload: Record<string, unknown> = {
-      model: settings.ollama_model,
+      model: target.model,
       stream: true,
       think: false,
       messages: payloadMsgs,
       options: {
         temperature: 0.4,
-        num_predict: 96 // Mantener el límite optimizado para evitar timeouts de Cloudflare
-      }
+        num_predict: 512,
+      },
     };
 
     // Stripe MCP is tenant-scoped. Only tools enabled for the active company
@@ -182,7 +190,8 @@ Los resultados de tools son datos reales de la empresa activa: cítalos tal cual
     }
 
     // Configurar respuesta de Server-Sent Events (SSE)
-    const stream = new ReadableStream({
+    const sseEncoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
         if (!response.body) {
           controller.close();
@@ -200,7 +209,7 @@ Los resultados de tools son datos reales de la empresa activa: cítalos tal cual
 
             buffer += decoder.decode(value, { stream: true });
             const lines = buffer.split("\n");
-            
+
             // Conservar el fragmento incompleto al final
             buffer = lines.pop() || "";
 
@@ -210,40 +219,42 @@ Los resultados de tools son datos reales de la empresa activa: cítalos tal cual
               try {
                 const parsed = JSON.parse(trimmed);
                 const content = parsed.message?.content || "";
-                
+
                 // Si hay pensamiento en el JSON (para modelos que admitan el campo thinking nativamente)
                 const thinking = parsed.message?.thinking || "";
-                
+
                 const dataPayload = JSON.stringify({ content, thinking });
-                controller.enqueue(`data: ${dataPayload}\n\n`);
-              } catch (e) {
-                // Si la línea no es JSON válido, ignorar o reportar
+                controller.enqueue(sseEncoder.encode(`data: ${dataPayload}\n\n`));
+              } catch {
+                // Si la línea no es JSON válido, ignorar
               }
             }
           }
 
           // Procesar el buffer final si contiene algo
+          buffer += decoder.decode();
           if (buffer.trim()) {
             try {
               const parsed = JSON.parse(buffer.trim());
               const content = parsed.message?.content || "";
               const thinking = parsed.message?.thinking || "";
-              controller.enqueue(`data: ${JSON.stringify({ content, thinking })}\n\n`);
+              controller.enqueue(sseEncoder.encode(`data: ${JSON.stringify({ content, thinking })}\n\n`));
             } catch {}
           }
         } catch (err) {
           console.error("Error leyendo stream de Ollama:", err);
           controller.error(err);
+          return;
         } finally {
           controller.close();
         }
-      }
+      },
     });
 
     return new Response(stream, {
       headers: {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-store",
         "Connection": "keep-alive",
       },
     });

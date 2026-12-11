@@ -1,9 +1,34 @@
 import {
+  decryptOAuthPayload,
+  encryptOAuthPayload,
+} from "../../../src/lib/ai/oauth-crypto";
+import {
+  createOpenAiAuthorization,
+  exchangeOpenAiCode,
+  hasDirectPlanScope,
+  OPENAI_OAUTH_DYNAMIC_CLIENT_ID,
+  refreshOpenAiToken,
+  resolveOpenAiOAuthClient,
+  revokeOpenAiToken,
+  type OpenAiOAuthCredential,
+} from "../../../src/lib/ai/openai-oauth";
+import {
+  buildCrmSystemPrompt,
+  checkAiHealth,
+  DEFAULT_OPENAI_BASE_URL,
+  DEFAULT_OPENAI_MODEL,
+  normalizeAiProvider,
+  runAiChat,
+  sanitizeAiBaseUrl,
+  streamAiChat,
+  type AiProviderConfig,
+} from "../../../src/lib/ai/provider";
+import {
   resolveDefaultsForNewProduct,
   validateProductFields,
   validateProductPublicationInvariants,
 } from "../../../src/lib/inventory/publication-rules";
-import type { ProductInput } from "../../../src/lib/types";
+import type { AiMessage, AiProvider, Product, ProductInput, Sale } from "../../../src/lib/types";
 import { isVatRate, lineBreakdown, type VatRate } from "../../../src/lib/vat";
 
 export interface D1Result<T = Record<string, unknown>> {
@@ -34,6 +59,13 @@ export interface Fetcher {
 export interface Env {
   DB: D1Database;
   ASSETS: Fetcher;
+  OPENAI_API_KEY?: string;
+  OPENAI_BASE_URL?: string;
+  OPENAI_MODEL?: string;
+  OPENAI_OAUTH_CLIENT_ID?: string;
+  OPENAI_OAUTH_CLIENT_SECRET?: string;
+  OPENAI_OAUTH_ENCRYPTION_KEY?: string;
+  HEXA_MASTER_ENCRYPTION_KEY?: string;
 }
 
 class HttpError extends Error {
@@ -719,6 +751,204 @@ async function upsertProductRecord(
   return mapProductRow(row!);
 }
 
+type WorkerSettings = {
+  shop_name: string;
+  ollama_model: string;
+  ollama_url: string;
+  ai_provider: AiProvider;
+  openai_model: string;
+  openai_base_url: string;
+  openai_oauth_client_id: string;
+  default_vat: number;
+  idle_timeout_minutes: number;
+  [key: string]: string | number;
+};
+
+type LoadedUserOAuth = {
+  connected: boolean;
+  access_token: string;
+  refresh_token: string;
+  account_email: string;
+  has_direct_plan_scope: boolean;
+  expires_at: number | null;
+  client_id: string;
+  ext_agent_host_id: string;
+  error: string;
+};
+
+function oauthMasterKey(env: Env): string {
+  return (env.OPENAI_OAUTH_ENCRYPTION_KEY || env.HEXA_MASTER_ENCRYPTION_KEY || "").trim();
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function openaiOAuthPopupHtml(ok: boolean, message: string, status = 200) {
+  const payload = JSON.stringify({ type: "hexa-openai-oauth", ok, message }).replace(/</g, "\\u003c");
+  return new Response(
+    `<!doctype html><meta charset="utf-8"><title>ChatGPT OAuth</title><p>${ok ? "ChatGPT conectado. Ya puedes cerrar esta ventana." : "No se pudo conectar ChatGPT."}</p>${!ok && message ? `<p>${escapeHtml(message)}</p>` : ""}<script>window.opener?.postMessage(${payload}, window.location.origin); window.close();</script>`,
+    {
+      status,
+      headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+    },
+  );
+}
+
+async function readSettings(env: Env): Promise<WorkerSettings> {
+  const rows = await env.DB.prepare("SELECT key,value FROM settings").all<{ key: string; value: string }>();
+  const raw = Object.fromEntries(rows.results.map((x) => [x.key, x.value]));
+  const vatNum = Number(raw.default_vat ?? "21");
+  const idleNum = Number(raw.idle_timeout_minutes ?? "15");
+  return {
+    ...raw,
+    shop_name: String(raw.shop_name || "Hexa"),
+    ollama_model: String(raw.ollama_model ?? ""),
+    ollama_url: String(raw.ollama_url ?? ""),
+    ai_provider: normalizeAiProvider(raw.ai_provider),
+    openai_model: String(raw.openai_model || env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL),
+    openai_base_url: String(raw.openai_base_url || env.OPENAI_BASE_URL || DEFAULT_OPENAI_BASE_URL),
+    openai_oauth_client_id: String(raw.openai_oauth_client_id || env.OPENAI_OAUTH_CLIENT_ID || "").trim(),
+    default_vat: isVatRate(vatNum) ? vatNum : 21,
+    idle_timeout_minutes: Number.isInteger(idleNum) && idleNum >= 0 && idleNum <= 480 ? idleNum : 15,
+  };
+}
+
+async function loadUserOpenAiOAuth(env: Env, userId: number): Promise<LoadedUserOAuth> {
+  const empty: LoadedUserOAuth = {
+    connected: false,
+    access_token: "",
+    refresh_token: "",
+    account_email: "",
+    has_direct_plan_scope: false,
+    expires_at: null,
+    client_id: "",
+    ext_agent_host_id: "",
+    error: "",
+  };
+
+  let row: Record<string, unknown> | null = null;
+  try {
+    row = await env.DB.prepare(
+      "SELECT user_id, client_id, ext_agent_host_id, account_email, account_sub, granted_scopes, token_ciphertext, expires_at FROM openai_oauth_connections WHERE user_id = ?",
+    )
+      .bind(userId)
+      .first<Record<string, unknown>>();
+  } catch {
+    return empty;
+  }
+
+  if (!row) return empty;
+  const masterKey = oauthMasterKey(env);
+  const baseMeta = {
+    connected: true,
+    access_token: "",
+    refresh_token: "",
+    account_email: String(row.account_email ?? ""),
+    has_direct_plan_scope: hasDirectPlanScope(String(row.granted_scopes ?? "")),
+    expires_at: Number(row.expires_at ?? 0) || null,
+    client_id: String(row.client_id ?? ""),
+    ext_agent_host_id: String(row.ext_agent_host_id ?? ""),
+    error: "",
+  };
+  if (!masterKey) {
+    return {
+      ...baseMeta,
+      error: "Falta el secreto HEXA_MASTER_ENCRYPTION_KEY (o OPENAI_OAUTH_ENCRYPTION_KEY) en el servidor.",
+    };
+  }
+
+  try {
+    const rawJson = await decryptOAuthPayload(String(row.token_ciphertext ?? ""), masterKey);
+    const parsed = JSON.parse(rawJson) as OpenAiOAuthCredential;
+    const refreshed = await refreshOpenAiToken({
+      credential: parsed,
+      clientSecret: env.OPENAI_OAUTH_CLIENT_SECRET,
+    });
+    if (refreshed.access_token !== parsed.access_token || refreshed.expires_at !== parsed.expires_at) {
+      const nextCipher = await encryptOAuthPayload(JSON.stringify(refreshed), masterKey);
+      await env.DB.prepare(
+        "UPDATE openai_oauth_connections SET token_ciphertext = ?, granted_scopes = ?, expires_at = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
+      )
+        .bind(nextCipher, refreshed.scope, refreshed.expires_at, userId)
+        .run();
+    }
+    return {
+      connected: true,
+      access_token: refreshed.access_token,
+      refresh_token: refreshed.refresh_token,
+      account_email: refreshed.account_email || baseMeta.account_email,
+      has_direct_plan_scope: hasDirectPlanScope(refreshed.scope || String(row.granted_scopes ?? "")),
+      expires_at: refreshed.expires_at,
+      client_id: refreshed.client_id || baseMeta.client_id,
+      ext_agent_host_id: baseMeta.ext_agent_host_id,
+      error: "",
+    };
+  } catch (cause) {
+    return {
+      ...baseMeta,
+      error: cause instanceof Error ? cause.message : "La sesión OAuth de ChatGPT no es válida.",
+    };
+  }
+}
+
+function workerAiConfig(env: Env, settings: WorkerSettings, oauth: LoadedUserOAuth): AiProviderConfig {
+  return {
+    aiProvider: settings.ai_provider,
+    openaiOAuthAccessToken: oauth.access_token || null,
+    openaiOAuthEmail: oauth.account_email || null,
+    openaiOAuthConnected: oauth.connected && !oauth.error && Boolean(oauth.access_token),
+    openaiOAuthError: oauth.error || null,
+    openaiApiKey: env.OPENAI_API_KEY,
+    openaiBaseUrl: settings.openai_base_url || env.OPENAI_BASE_URL || DEFAULT_OPENAI_BASE_URL,
+    openaiModel: settings.openai_model || env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL,
+    ollamaUrl: settings.ollama_url,
+    ollamaModel: settings.ollama_model,
+  };
+}
+
+async function buildWorkerAiPrompt(env: Env, companyId: number, settings: WorkerSettings): Promise<string> {
+  const [company, stats, productRows, saleRows] = await Promise.all([
+    env.DB.prepare("SELECT trade_name FROM companies WHERE id = ?")
+      .bind(companyId)
+      .first<{ trade_name?: string }>(),
+    queryDashboardStats(env, companyId),
+    env.DB.prepare("SELECT * FROM products WHERE company_id = ? AND active = 1 ORDER BY name")
+      .bind(companyId)
+      .all<Record<string, unknown>>(),
+    env.DB.prepare(
+      "SELECT s.*, c.name AS customer_name FROM sales s LEFT JOIN customers c ON c.id=s.customer_id WHERE s.company_id=? ORDER BY s.sold_at DESC LIMIT 50",
+    )
+      .bind(companyId)
+      .all<Record<string, unknown>>(),
+  ]);
+
+  const products = productRows.results.map(mapProductRow) as unknown as Product[];
+  const sales: Sale[] = [];
+  for (const row of saleRows.results) {
+    const lineRows = await env.DB.prepare(
+      "SELECT sl.*, p.name AS product_name FROM sale_lines sl JOIN products p ON p.id = sl.product_id WHERE sl.sale_id = ?",
+    )
+      .bind(row.id)
+      .all<Record<string, unknown>>();
+    sales.push({
+      ...(row as unknown as Sale),
+      lines: lineRows.results as unknown as Sale["lines"],
+    });
+  }
+
+  return buildCrmSystemPrompt({
+    shopName: String(company?.trade_name || settings.shop_name || "Hexa"),
+    stats: stats as unknown as Parameters<typeof buildCrmSystemPrompt>[0]["stats"],
+    products,
+    sales,
+  });
+}
+
 async function rpc(request: Request, env: Env) {
   let payload: { cmd?: string; args?: Record<string, unknown> };
   try {
@@ -1281,39 +1511,79 @@ async function rpc(request: Request, env: Env) {
       return json(await env.DB.prepare("SELECT * FROM customers WHERE id=?").bind(created.meta.last_row_id).first());
     }
     if (cmd === "get_settings") {
-      const rows = await env.DB.prepare("SELECT key,value FROM settings").all<{ key: string; value: string }>();
-      return json(
-        Object.fromEntries(
-          rows.results.map((x: { key: string; value: string }) => [
-            x.key,
-            x.key === "default_vat" || x.key === "idle_timeout_minutes" ? Number(x.value) : x.value,
-          ]),
-        ),
-      );
+      return json(await readSettings(env));
     }
     if (cmd === "update_settings") {
       if (user.role !== "admin") return error("No autorizado", 403);
       const partial = (args.partial ?? {}) as Record<string, unknown>;
-      const permitted = ["shop_name", "ollama_model", "ollama_url", "default_vat", "idle_timeout_minutes"];
-      await env.DB.batch(
-        permitted
-          .filter((key) => key in partial)
-          .map((key) =>
-            env.DB.prepare("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(
-              key,
-              String(partial[key]),
-            ),
+      const permitted = [
+        "shop_name",
+        "ollama_model",
+        "ollama_url",
+        "ai_provider",
+        "openai_model",
+        "openai_base_url",
+        "openai_oauth_client_id",
+        "default_vat",
+        "idle_timeout_minutes",
+      ];
+      const updates: Array<[string, string]> = [];
+      for (const key of permitted) {
+        if (!(key in partial) || partial[key] === undefined) continue;
+        if (key === "ai_provider") {
+          const val = String(partial[key] ?? "").trim().toLowerCase();
+          if (val !== "auto" && val !== "openai_oauth" && val !== "openai" && val !== "ollama") {
+            return error("Proveedor de IA no válido", 400);
+          }
+          updates.push([key, val]);
+          continue;
+        }
+        if (key === "openai_oauth_client_id") {
+          updates.push([key, String(partial[key] ?? "").trim()]);
+          continue;
+        }
+        if (key === "openai_base_url") {
+          const rawUrl = String(partial[key] ?? "").trim();
+          try {
+            updates.push([key, rawUrl ? sanitizeAiBaseUrl(rawUrl, DEFAULT_OPENAI_BASE_URL) : ""]);
+          } catch (cause) {
+            return error(cause instanceof Error ? cause.message : "URL de OpenAI no válida", 400);
+          }
+          continue;
+        }
+        if (key === "ollama_url") {
+          const rawUrl = String(partial[key] ?? "").trim();
+          try {
+            updates.push([key, rawUrl ? sanitizeAiBaseUrl(rawUrl, "", { allowHttp: true }) : ""]);
+          } catch (cause) {
+            return error(cause instanceof Error ? cause.message : "URL de Ollama no válida", 400);
+          }
+          continue;
+        }
+        updates.push([key, String(partial[key] ?? "")]);
+      }
+      if (updates.length > 0) {
+        await env.DB.batch(
+          updates.map(([key, val]) =>
+            env.DB.prepare(
+              "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            ).bind(key, val),
           ),
-      );
-      const rows = await env.DB.prepare("SELECT key,value FROM settings").all<{ key: string; value: string }>();
-      return json(
-        Object.fromEntries(
-          rows.results.map((x: { key: string; value: string }) => [
-            x.key,
-            x.key === "default_vat" || x.key === "idle_timeout_minutes" ? Number(x.value) : x.value,
-          ]),
-        ),
-      );
+        );
+      }
+      return json(await readSettings(env));
+    }
+    if (cmd === "ollama_health") {
+      const [settings, oauth] = await Promise.all([readSettings(env), loadUserOpenAiOAuth(env, user.id)]);
+      return json(await checkAiHealth(workerAiConfig(env, settings, oauth)));
+    }
+    if (cmd === "ai_chat") {
+      if (!Array.isArray(args.messages)) {
+        return error("Mensajes inválidos", 400);
+      }
+      const [settings, oauth] = await Promise.all([readSettings(env), loadUserOpenAiOAuth(env, user.id)]);
+      const prompt = await buildWorkerAiPrompt(env, companyId, settings);
+      return json(await runAiChat(workerAiConfig(env, settings, oauth), prompt, args.messages as AiMessage[]));
     }
     if (cmd === "dashboard_stats") {
       return json(await queryDashboardStats(env, companyId));
@@ -1822,6 +2092,206 @@ async function operatorSalesPost(request: Request, env: Env) {
   }
 }
 
+async function openaiOAuthStatus(request: Request, env: Env) {
+  const user = await authenticate(env, request, {});
+  const url = new URL(request.url);
+  const [settings, oauth] = await Promise.all([readSettings(env), loadUserOpenAiOAuth(env, user.id)]);
+  const configuredClientId = (settings.openai_oauth_client_id || env.OPENAI_OAUTH_CLIENT_ID || "").trim();
+  const persistedIssued =
+    oauth.client_id && oauth.client_id !== OPENAI_OAUTH_DYNAMIC_CLIENT_ID ? oauth.client_id : null;
+  const resolution = resolveOpenAiOAuthClient(url, configuredClientId, persistedIssued);
+  return json({
+    connected: oauth.connected && !oauth.error && Boolean(oauth.access_token),
+    account_email: oauth.account_email,
+    has_direct_plan_scope: oauth.has_direct_plan_scope,
+    expires_at: oauth.expires_at,
+    redirect_uri: resolution.redirectUri,
+    client_id_configured: Boolean(configuredClientId),
+    mode: resolution.mode,
+    encryption_key_configured: Boolean(oauthMasterKey(env)),
+  });
+}
+
+async function openaiOAuthConnect(request: Request, env: Env) {
+  const user = await authenticate(env, request, {});
+  if (!oauthMasterKey(env)) {
+    return error(
+      "Falta el secreto HEXA_MASTER_ENCRYPTION_KEY (o OPENAI_OAUTH_ENCRYPTION_KEY) en el servidor para cifrar los tokens OAuth.",
+      503,
+    );
+  }
+  const url = new URL(request.url);
+  const [settings, existing] = await Promise.all([readSettings(env), loadUserOpenAiOAuth(env, user.id)]);
+  const configuredClientId = (settings.openai_oauth_client_id || env.OPENAI_OAUTH_CLIENT_ID || "").trim();
+  const persistedIssued =
+    existing.client_id && existing.client_id !== OPENAI_OAUTH_DYNAMIC_CLIENT_ID
+      ? existing.client_id
+      : null;
+
+  let authData: Awaited<ReturnType<typeof createOpenAiAuthorization>>;
+  try {
+    authData = await createOpenAiAuthorization({
+      requestUrl: url,
+      configuredClientId,
+      persistedIssuedClientId: persistedIssued,
+      existingHostId: existing.ext_agent_host_id || null,
+    });
+  } catch (cause) {
+    return error(cause instanceof Error ? cause.message : "OAuth de ChatGPT no disponible", 400);
+  }
+
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM openai_oauth_states WHERE datetime(expires_at) <= CURRENT_TIMESTAMP"),
+    env.DB.prepare(
+      `INSERT INTO openai_oauth_states (state, user_id, company_id, code_verifier, nonce, redirect_uri, client_id, ext_agent_host_id, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      authData.state,
+      user.id,
+      user.active_company_id,
+      authData.code_verifier,
+      authData.nonce,
+      authData.redirect_uri,
+      authData.client_id,
+      authData.ext_agent_host_id,
+      expiresAt,
+    ),
+  ]);
+
+  return json({
+    authorization_url: authData.authorization_url,
+    redirect_uri: authData.redirect_uri,
+    mode: authData.mode,
+  });
+}
+
+async function openaiOAuthCallback(request: Request, env: Env) {
+  const url = new URL(request.url);
+  const state = url.searchParams.get("state") ?? "";
+  if (!state) return openaiOAuthPopupHtml(false, "Estado OAuth inválido", 400);
+
+  const stateRow = await env.DB.prepare(
+    "SELECT state, user_id, code_verifier, redirect_uri, client_id, ext_agent_host_id, expires_at FROM openai_oauth_states WHERE state = ?",
+  )
+    .bind(state)
+    .first<{
+      state: string;
+      user_id: number;
+      code_verifier: string;
+      redirect_uri: string;
+      client_id: string;
+      ext_agent_host_id: string;
+      expires_at: string;
+    }>();
+
+  if (!stateRow) {
+    return openaiOAuthPopupHtml(false, "Estado OAuth inválido o ya consumido", 400);
+  }
+  await env.DB.prepare("DELETE FROM openai_oauth_states WHERE state = ?").bind(state).run();
+
+  const expiryMs = Date.parse(stateRow.expires_at);
+  if (!Number.isFinite(expiryMs) || expiryMs <= Date.now()) {
+    return openaiOAuthPopupHtml(false, "La autorización OAuth caducó. Inténtalo de nuevo.", 400);
+  }
+
+  const oauthErr = url.searchParams.get("error");
+  if (oauthErr) {
+    const desc = url.searchParams.get("error_description") || oauthErr;
+    return openaiOAuthPopupHtml(false, desc, 400);
+  }
+
+  const code = url.searchParams.get("code");
+  if (!code) {
+    return openaiOAuthPopupHtml(false, "Falta el código de autorización", 400);
+  }
+
+  const masterKey = oauthMasterKey(env);
+  if (!masterKey) {
+    return openaiOAuthPopupHtml(
+      false,
+      "Falta HEXA_MASTER_ENCRYPTION_KEY en el servidor para guardar la sesión OAuth.",
+      503,
+    );
+  }
+
+  try {
+    const issuedClientId = url.searchParams.get("client_id")?.trim() || stateRow.client_id;
+    const credential = await exchangeOpenAiCode({
+      code,
+      redirectUri: stateRow.redirect_uri,
+      codeVerifier: stateRow.code_verifier,
+      clientId: issuedClientId,
+      clientSecret: env.OPENAI_OAUTH_CLIENT_SECRET,
+    });
+    const cipher = await encryptOAuthPayload(JSON.stringify(credential), masterKey);
+    await env.DB.prepare(
+      `INSERT INTO openai_oauth_connections
+         (user_id, client_id, ext_agent_host_id, account_email, account_sub, granted_scopes, token_ciphertext, expires_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+       ON CONFLICT(user_id) DO UPDATE SET
+         client_id = excluded.client_id,
+         ext_agent_host_id = excluded.ext_agent_host_id,
+         account_email = excluded.account_email,
+         account_sub = excluded.account_sub,
+         granted_scopes = excluded.granted_scopes,
+         token_ciphertext = excluded.token_ciphertext,
+         expires_at = excluded.expires_at,
+         updated_at = CURRENT_TIMESTAMP`,
+    )
+      .bind(
+        stateRow.user_id,
+        credential.client_id,
+        stateRow.ext_agent_host_id,
+        credential.account_email ?? "",
+        credential.account_sub ?? "",
+        credential.scope,
+        cipher,
+        credential.expires_at,
+      )
+      .run();
+
+    return openaiOAuthPopupHtml(true, "ChatGPT conectado");
+  } catch (cause) {
+    return openaiOAuthPopupHtml(
+      false,
+      cause instanceof Error ? cause.message : "No se pudo completar OAuth con ChatGPT",
+      500,
+    );
+  }
+}
+
+async function openaiOAuthDisconnect(request: Request, env: Env) {
+  const user = await authenticate(env, request, {});
+  const oauth = await loadUserOpenAiOAuth(env, user.id);
+  const revokeTarget = oauth.refresh_token || oauth.access_token;
+  if (revokeTarget && oauth.client_id) {
+    await revokeOpenAiToken({
+      token: revokeTarget,
+      clientId: oauth.client_id,
+      clientSecret: env.OPENAI_OAUTH_CLIENT_SECRET,
+    });
+  }
+  await env.DB.prepare("DELETE FROM openai_oauth_connections WHERE user_id = ?").bind(user.id).run();
+  return json({ connected: false });
+}
+
+async function aiStream(request: Request, env: Env) {
+  const user = await authenticate(env, request, {});
+  let body: { messages?: unknown };
+  try {
+    body = await request.json();
+  } catch {
+    return error("JSON no válido", 400);
+  }
+  if (!Array.isArray(body.messages)) {
+    return error("Mensajes inválidos", 400);
+  }
+  const [settings, oauth] = await Promise.all([readSettings(env), loadUserOpenAiOAuth(env, user.id)]);
+  const prompt = await buildWorkerAiPrompt(env, user.active_company_id, settings);
+  return await streamAiChat(workerAiConfig(env, settings, oauth), prompt, body.messages as AiMessage[]);
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -1865,6 +2335,11 @@ export default {
       if (url.pathname === "/api/v1/operator/dashboard" && request.method === "GET") {
         return await operatorDashboardGet(request, env);
       }
+      if (url.pathname === "/api/ai/openai/status" && request.method === "GET") return await openaiOAuthStatus(request, env);
+      if (url.pathname === "/api/ai/openai/connect" && request.method === "POST") return await openaiOAuthConnect(request, env);
+      if (url.pathname === "/api/ai/openai/callback" && request.method === "GET") return await openaiOAuthCallback(request, env);
+      if (url.pathname === "/api/ai/openai/disconnect" && request.method === "POST") return await openaiOAuthDisconnect(request, env);
+      if (url.pathname === "/api/ai/stream" && request.method === "POST") return await aiStream(request, env);
       if (url.pathname === "/api/rpc" && request.method === "POST") return await rpc(request, env);
       if (url.pathname.startsWith("/api/")) return error("Ruta API no encontrada", 404);
       if (env.ASSETS) return env.ASSETS.fetch(request);
