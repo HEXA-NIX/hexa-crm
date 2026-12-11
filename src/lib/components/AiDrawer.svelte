@@ -1,7 +1,7 @@
 <script lang="ts">
   import { fly, fade } from "svelte/transition";
-  import { api } from "$lib/api/client";
-  import type { AiMessage, PluginKey, Product, Sale, DashboardStats, VatSummary } from "$lib/types";
+  import { api, WEB_DATA_MODE } from "$lib/api/client";
+  import type { AiHealth, AiMessage, PluginKey, Product, Sale, DashboardStats, VatSummary } from "$lib/types";
   import {
     aiPopup,
     closeAiChat,
@@ -16,7 +16,7 @@
   let messages = $state<AiMessage[]>([]);
   let input = $state("");
   let loading = $state(false);
-  let health = $state<{ ok: boolean; models: string[] } | null>(null);
+  let health = $state<AiHealth | null>(null);
   let pendingApproval = $state<{
     plugin_key: PluginKey;
     tool_name: string;
@@ -187,77 +187,86 @@
     let ttsIndex = 0;
 
     try {
-      const token = getToken();
-      const response = await fetch("/api/ai/stream", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${token}`
-        },
-        body: JSON.stringify({ messages: messages.slice(0, -1) }), // Excluir el mensaje asistente vacío
-      });
+      if (WEB_DATA_MODE === "local" || api.isTauri()) {
+        const result = await api.aiChat(messages.slice(0, -1));
+        messages[messages.length - 1].content = result.reply;
+        const parsedReply = parseMessageContent(result.reply);
+        if (parsedReply.reply) {
+          speakText(parsedReply.reply);
+        }
+      } else {
+        const token = getToken();
+        const response = await fetch("/api/ai/stream", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${token}`
+          },
+          body: JSON.stringify({ messages: messages.slice(0, -1) }), // Excluir el mensaje asistente vacío
+        });
 
-      if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.error || `HTTP error! status: ${response.status}`);
-      }
+        if (!response.ok) {
+          const errData = await response.json().catch(() => ({}));
+          throw new Error(errData.error || `HTTP error! status: ${response.status}`);
+        }
 
-      if (!response.body) throw new Error("Cuerpo del stream vacío");
+        if (!response.body) throw new Error("Cuerpo del stream vacío");
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
 
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() || "";
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
 
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || !trimmed.startsWith("data: ")) continue;
-          
-          try {
-            const parsed = JSON.parse(trimmed.substring(6));
-            const textChunk = parsed.content || "";
-            if (parsed.approval) pendingApproval = parsed.approval;
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed || !trimmed.startsWith("data: ")) continue;
             
-            // Actualizar el texto del asistente en la lista
-            messages[messages.length - 1].content += textChunk;
-            
-            // Procesamiento de voz reactivo
-            const parsedContent = parseMessageContent(messages[messages.length - 1].content);
-            const newReplyText = parsedContent.reply.slice(ttsIndex);
-            
-            if (newReplyText) {
-              ttsBuffer += newReplyText;
-              ttsIndex = parsedContent.reply.length;
+            try {
+              const parsed = JSON.parse(trimmed.substring(6));
+              const textChunk = parsed.content || "";
+              if (parsed.approval) pendingApproval = parsed.approval;
+              
+              // Actualizar el texto del asistente en la lista
+              messages[messages.length - 1].content += textChunk;
+              
+              // Procesamiento de voz reactivo
+              const parsedContent = parseMessageContent(messages[messages.length - 1].content);
+              const newReplyText = parsedContent.reply.slice(ttsIndex);
+              
+              if (newReplyText) {
+                ttsBuffer += newReplyText;
+                ttsIndex = parsedContent.reply.length;
 
-              // Buscar oraciones completas en el buffer de voz
-              const sentenceEndRegex = /([^.!?\n]+[.!?\n])/g;
-              let match;
-              let lastIndex = 0;
-              while ((match = sentenceEndRegex.exec(ttsBuffer)) !== null) {
-                const sentence = match[1];
-                speakText(sentence);
-                lastIndex = sentenceEndRegex.lastIndex;
+                // Buscar oraciones completas en el buffer de voz
+                const sentenceEndRegex = /([^.!?\n]+[.!?\n])/g;
+                let match;
+                let lastIndex = 0;
+                while ((match = sentenceEndRegex.exec(ttsBuffer)) !== null) {
+                  const sentence = match[1];
+                  speakText(sentence);
+                  lastIndex = sentenceEndRegex.lastIndex;
+                }
+                if (lastIndex > 0) {
+                  ttsBuffer = ttsBuffer.slice(lastIndex);
+                }
               }
-              if (lastIndex > 0) {
-                ttsBuffer = ttsBuffer.slice(lastIndex);
-              }
+            } catch (e) {
+              // Error de parseo de línea individual, ignorar
             }
-          } catch (e) {
-            // Error de parseo de línea individual, ignorar
           }
         }
-      }
 
-      // Procesar buffer final si contiene algo
-      if (ttsBuffer.trim()) {
-        speakText(ttsBuffer);
+        // Procesar buffer final si contiene algo
+        if (ttsBuffer.trim()) {
+          speakText(ttsBuffer);
+        }
       }
 
       // Auto-enrutamiento de pestañas en el panel lateral
@@ -393,11 +402,16 @@
               Lucía
             </h2>
           </div>
-          <p class="mt-0.5 truncate text-[11px] text-[var(--color-muted-dim)]" title={health?.ok ? health.models.join(", ") : undefined}>
-            {#if health?.ok}
-              Ollama listo · {health.models.length} modelo(s) ({health.models[0]})
+          <p class="mt-0.5 truncate text-[11px] text-[var(--color-muted-dim)]" title={health?.ok ? health.models.join(", ") : health?.error}>
+            {#if health?.ok && health.provider === "openai_oauth"}
+              ChatGPT conectado · {health.active_model || health.models[0] || "OAuth"}
+            {:else if health?.ok && health.provider === "openai"}
+              OpenAI listo · {health.active_model || health.models[0] || "API"}
+            {:else if health?.ok}
+              Ollama listo · {health.models.length} modelo(s) ({health.active_model || health.models[0] || "local"})
             {:else if health}
-              Ollama offline — revisa Ajustes / ollama serve
+              <span>{health.error || "Asistente IA sin conectar"} · </span>
+              <a href="/ajustes?seccion=ia" class="underline hover:text-[var(--color-purple-bright)]">Configurar en Ajustes</a>
             {:else}
               Comprobando…
             {/if}

@@ -208,6 +208,63 @@ try {
     throw new Error(`CF operator/sales GET failed: ${opSales.status} ${opSales.text}`);
   }
 
+  const aiHealth = await req("/api/rpc", { method: "POST", headers: auth, body: JSON.stringify({ cmd: "ollama_health", args: {} }) });
+  if (aiHealth.status !== 200 || aiHealth.json?.provider !== "unconfigured") {
+    throw new Error(`Expected ollama_health provider=unconfigured, got ${aiHealth.status} ${aiHealth.text}`);
+  }
+
+  const aiStreamUnauth = await req("/api/ai/stream", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ messages: [{ role: "user", content: "Hola" }] }),
+  });
+  if (aiStreamUnauth.status !== 401) {
+    throw new Error(`Expected 401 for unauthenticated /api/ai/stream, got ${aiStreamUnauth.status}`);
+  }
+
+  const aiStreamUnconf = await req("/api/ai/stream", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ messages: [{ role: "user", content: "Hola" }] }),
+  });
+  if (aiStreamUnconf.status !== 503 || !aiStreamUnconf.json?.error) {
+    throw new Error(`Expected 503 JSON for unconfigured /api/ai/stream, got ${aiStreamUnconf.status} ${aiStreamUnconf.text}`);
+  }
+
+  const oauthStatusUnauth = await req("/api/ai/openai/status");
+  if (oauthStatusUnauth.status !== 401) {
+    throw new Error(`Expected 401 for unauthenticated /api/ai/openai/status, got ${oauthStatusUnauth.status}`);
+  }
+
+  const oauthStatusAuth = await req("/api/ai/openai/status", { headers: auth });
+  if (
+    oauthStatusAuth.status !== 200 ||
+    oauthStatusAuth.json?.connected !== false ||
+    !["dynamic", "needs_client_id"].includes(oauthStatusAuth.json?.mode) ||
+    oauthStatusAuth.json?.encryption_key_configured !== false
+  ) {
+    throw new Error(`Unexpected /api/ai/openai/status response: ${oauthStatusAuth.status} ${oauthStatusAuth.text}`);
+  }
+
+  const setOAuthClient = await req("/api/rpc", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ cmd: "update_settings", args: { partial: { openai_oauth_client_id: "oaiapp_e2e_test" } } }),
+  });
+  if (setOAuthClient.status !== 200 || setOAuthClient.json?.openai_oauth_client_id !== "oaiapp_e2e_test") {
+    throw new Error(`Failed to persist openai_oauth_client_id: ${setOAuthClient.status} ${setOAuthClient.text}`);
+  }
+
+  const oauthStatusReg = await req("/api/ai/openai/status", { headers: auth });
+  if (oauthStatusReg.status !== 200 || oauthStatusReg.json?.mode !== "registered" || !oauthStatusReg.json?.client_id_configured) {
+    throw new Error(`Expected registered OAuth mode, got ${oauthStatusReg.status} ${oauthStatusReg.text}`);
+  }
+
+  const oauthConnectNoKey = await req("/api/ai/openai/connect", { method: "POST", headers: auth });
+  if (oauthConnectNoKey.status !== 503 || !oauthConnectNoKey.json?.error) {
+    throw new Error(`Expected 503 for /api/ai/openai/connect without encryption key, got ${oauthConnectNoKey.status} ${oauthConnectNoKey.text}`);
+  }
+
   const api404 = await req("/api/v1/does-not-exist");
   if (api404.status !== 404 || !api404.json?.error) throw new Error(`Expected JSON 404, got ${api404.status} ${api404.text}`);
 

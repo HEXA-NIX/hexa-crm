@@ -133,6 +133,15 @@ class FakeD1Database implements D1Database {
   cashMovements: Row[] = [];
   stockMovements: Row[] = [];
   idempotencyKeys: Row[] = [];
+  openaiOAuthStates: Row[] = [];
+  openaiOAuthConnections: Row[] = [];
+  settings: Row[] = [
+    { key: "shop_name", value: "Hexa" },
+    { key: "ollama_model", value: "" },
+    { key: "ollama_url", value: "" },
+    { key: "default_vat", value: "21" },
+    { key: "idle_timeout_minutes", value: "15" },
+  ];
   nextId = 100;
   failOnQuery: RegExp | null = null;
 
@@ -249,9 +258,78 @@ class FakeD1Database implements D1Database {
       const c = this.companies.find((row) => row.id === params[0]);
       return { results: c ? [c] : [], success: true, meta: {} };
     }
+    if (sql.startsWith("SELECT trade_name FROM companies WHERE id = ?")) {
+      const c = this.companies.find((row) => row.id === params[0]);
+      return { results: c ? [{ trade_name: c.trade_name }] : [], success: true, meta: {} };
+    }
+    if (sql === "SELECT key,value FROM settings") {
+      return { results: this.settings, success: true, meta: {} };
+    }
+    if (sql.startsWith("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")) {
+      const key = String(params[0]);
+      const value = String(params[1]);
+      const existing = this.settings.find((row) => row.key === key);
+      if (existing) existing.value = value;
+      else this.settings.push({ key, value });
+      return { results: [], success: true, meta: { changes: 1 } };
+    }
+    if (sql.includes("AS sales_today_cents")) {
+      const cid = Number(params[0]);
+      const today = new Date().toISOString().slice(0, 10);
+      const rows = this.sales.filter(
+        (s) => s.company_id === cid && s.status === "completed" && String(s.sold_at ?? "").slice(0, 10) === today,
+      );
+      return {
+        results: [
+          {
+            sales_today_cents: rows.reduce((sum, s) => sum + Number(s.total_cents ?? 0), 0),
+            sales_today_count: rows.length,
+          },
+        ],
+        success: true,
+        meta: {},
+      };
+    }
+    if (sql.includes("AS sales_month_cents")) {
+      const cid = Number(params[0]);
+      const month = new Date().toISOString().slice(0, 7);
+      const rows = this.sales.filter(
+        (s) => s.company_id === cid && s.status === "completed" && String(s.sold_at ?? "").slice(0, 7) === month,
+      );
+      return {
+        results: [
+          {
+            sales_month_cents: rows.reduce((sum, s) => sum + Number(s.total_cents ?? 0), 0),
+            sales_month_count: rows.length,
+            vat_month_cents: rows.reduce((sum, s) => sum + Number(s.vat_cents ?? 0), 0),
+            base_month_cents: rows.reduce((sum, s) => sum + Number(s.subtotal_cents ?? 0), 0),
+          },
+        ],
+        success: true,
+        meta: {},
+      };
+    }
+    if (sql.includes("FROM cash_movements WHERE company_id = ?")) {
+      const cid = Number(params[0]);
+      const balance = this.cashMovements
+        .filter((m) => m.company_id === cid)
+        .reduce(
+          (sum, m) =>
+            sum + (m.kind === "expense" ? -Math.abs(Number(m.amount_cents ?? 0)) : Math.abs(Number(m.amount_cents ?? 0))),
+          0,
+        );
+      return { results: [{ balance }], success: true, meta: {} };
+    }
     if (sql.startsWith("SELECT * FROM products WHERE company_id = ?") || sql.startsWith("SELECT id, sku, name, description, category")) {
       const cid = Number(params[0]);
-      return { results: this.products.filter((p) => p.company_id === cid), success: true, meta: {} };
+      let rows = this.products.filter((p) => p.company_id === cid);
+      if (sql.includes("AND active = 1")) {
+        rows = rows.filter((p) => Number(p.active) === 1);
+      }
+      if (sql.includes("AND stock <= min_stock")) {
+        rows = rows.filter((p) => Number(p.stock) <= Number(p.min_stock));
+      }
+      return { results: rows, success: true, meta: {} };
     }
     if (sql.startsWith("SELECT * FROM suppliers WHERE company_id = ?")) {
       const cid = Number(params[0]);
@@ -483,6 +561,72 @@ class FakeD1Database implements D1Database {
     }
     if (sql.startsWith("INSERT INTO stock_balances")) {
       return { results: [], success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("SELECT user_id, client_id, ext_agent_host_id, account_email, account_sub, granted_scopes, token_ciphertext, expires_at FROM openai_oauth_connections WHERE user_id = ?")) {
+      const uid = Number(params[0]);
+      const row = this.openaiOAuthConnections.find((r) => Number(r.user_id) === uid);
+      return { results: row ? [row] : [], success: true, meta: {} };
+    }
+    if (sql.startsWith("DELETE FROM openai_oauth_states WHERE datetime(expires_at) <= CURRENT_TIMESTAMP")) {
+      const now = Date.now();
+      this.openaiOAuthStates = this.openaiOAuthStates.filter((r) => Date.parse(String(r.expires_at)) > now);
+      return { results: [], success: true, meta: { changes: 0 } };
+    }
+    if (sql.startsWith("INSERT INTO openai_oauth_states (")) {
+      this.openaiOAuthStates.push({
+        state: String(params[0]),
+        user_id: Number(params[1]),
+        company_id: Number(params[2]),
+        code_verifier: String(params[3]),
+        nonce: String(params[4]),
+        redirect_uri: String(params[5]),
+        client_id: String(params[6]),
+        ext_agent_host_id: String(params[7] ?? ""),
+        expires_at: String(params[8]),
+      });
+      return { results: [], success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("SELECT state, user_id, code_verifier, redirect_uri, client_id, ext_agent_host_id, expires_at FROM openai_oauth_states WHERE state = ?")) {
+      const row = this.openaiOAuthStates.find((r) => r.state === String(params[0]));
+      return { results: row ? [row] : [], success: true, meta: {} };
+    }
+    if (sql.startsWith("DELETE FROM openai_oauth_states WHERE state = ?")) {
+      const before = this.openaiOAuthStates.length;
+      this.openaiOAuthStates = this.openaiOAuthStates.filter((r) => r.state !== String(params[0]));
+      return { results: [], success: true, meta: { changes: before - this.openaiOAuthStates.length } };
+    }
+    if (sql.startsWith("INSERT INTO openai_oauth_connections")) {
+      const uid = Number(params[0]);
+      const next = {
+        user_id: uid,
+        client_id: String(params[1]),
+        ext_agent_host_id: String(params[2] ?? ""),
+        account_email: String(params[3] ?? ""),
+        account_sub: String(params[4] ?? ""),
+        granted_scopes: String(params[5] ?? ""),
+        token_ciphertext: String(params[6]),
+        expires_at: Number(params[7]),
+      };
+      const idx = this.openaiOAuthConnections.findIndex((r) => Number(r.user_id) === uid);
+      if (idx >= 0) this.openaiOAuthConnections[idx] = next;
+      else this.openaiOAuthConnections.push(next);
+      return { results: [], success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE openai_oauth_connections SET token_ciphertext = ?")) {
+      const uid = Number(params[3]);
+      const existing = this.openaiOAuthConnections.find((r) => Number(r.user_id) === uid);
+      if (existing) {
+        existing.token_ciphertext = String(params[0]);
+        existing.granted_scopes = String(params[1]);
+        existing.expires_at = Number(params[2]);
+      }
+      return { results: [], success: true, meta: { changes: existing ? 1 : 0 } };
+    }
+    if (sql.startsWith("DELETE FROM openai_oauth_connections WHERE user_id = ?")) {
+      const uid = Number(params[0]);
+      const before = this.openaiOAuthConnections.length;
+      this.openaiOAuthConnections = this.openaiOAuthConnections.filter((r) => Number(r.user_id) !== uid);
+      return { results: [], success: true, meta: { changes: before - this.openaiOAuthConnections.length } };
     }
     throw new Error(`Unexpected SQL in FakeD1Database: ${sql}`);
   }
@@ -775,5 +919,316 @@ describe("Cloudflare Worker D1 inventory & operator contract (Issue #89)", () =>
     );
     expect(conflict.status).toBe(409);
     expect(((await conflict.json()) as { code: string }).code).toBe("idempotency_conflict");
+  });
+
+  it("supports AI health, settings persistence, RPC ai_chat, and streaming /api/ai/stream with OpenAI", async () => {
+    const db = new FakeD1Database();
+    const env = makeEnv(db);
+
+    // Unauthenticated stream -> 401
+    const unauthStream = await worker.fetch(
+      new Request("https://crm.nix-0.com/api/ai/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messages: [{ role: "user", content: "Hola" }] }),
+      }),
+      env,
+    );
+    expect(unauthStream.status).toBe(401);
+
+    const loginRes = await rpcCall(env, "login", { username: "admin", pin: "1234" });
+    const { token } = (await loginRes.json()) as { token: string };
+
+    // Default unconfigured health + 503 stream
+    const unconfHealth = await rpcCall(env, "ollama_health", {}, token);
+    expect(unconfHealth.status).toBe(200);
+    expect(await unconfHealth.json()).toMatchObject({
+      ok: false,
+      provider: "unconfigured",
+      openai_key_configured: false,
+    });
+
+    const unconfStream = await worker.fetch(
+      new Request("https://crm.nix-0.com/api/ai/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ messages: [{ role: "user", content: "Hola" }] }),
+      }),
+      env,
+    );
+    expect(unconfStream.status).toBe(503);
+
+    // Settings validation & persistence
+    const badProvider = await rpcCall(
+      env,
+      "update_settings",
+      { partial: { ai_provider: "invalid" } },
+      token,
+    );
+    expect(badProvider.status).toBe(400);
+
+    const updatedSettingsRes = await rpcCall(
+      env,
+      "update_settings",
+      {
+        partial: {
+          ai_provider: "openai",
+          openai_model: "gpt-5.4-mini",
+          openai_base_url: "https://api.openai.com/v1/",
+        },
+      },
+      token,
+    );
+    expect(updatedSettingsRes.status).toBe(200);
+    expect(await updatedSettingsRes.json()).toMatchObject({
+      ai_provider: "openai",
+      openai_model: "gpt-5.4-mini",
+      openai_base_url: "https://api.openai.com/v1",
+    });
+
+    // Configure OpenAI secret on Worker env and mock upstream OpenAI fetch
+    const envWithOpenAi: Env = { ...env, OPENAI_API_KEY: "sk-test-worker" };
+    const originalFetch = globalThis.fetch;
+    let capturedSystemPrompt = "";
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const targetUrl = String(input);
+        if (targetUrl === "https://api.openai.com/v1/models") {
+          return Response.json({ data: [{ id: "gpt-5.4-mini" }, { id: "gpt-4o-mini" }] });
+        }
+        if (targetUrl === "https://api.openai.com/v1/chat/completions") {
+          const payload = JSON.parse(String(init?.body ?? "{}")) as {
+            stream?: boolean;
+            messages?: Array<{ role: string; content: string }>;
+          };
+          capturedSystemPrompt = payload.messages?.[0]?.content ?? "";
+          if (payload.stream) {
+            const enc = new TextEncoder();
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"Router "}}]}\n\n'));
+                  controller.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"Industrial en stock."}}]}\n\n'));
+                  controller.enqueue(enc.encode("data: [DONE]\n\n"));
+                  controller.close();
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "text/event-stream" } },
+            );
+          }
+          return Response.json({
+            model: "gpt-5.4-mini",
+            choices: [{ message: { content: "Tienes 8 unidades de Router Industrial." } }],
+          });
+        }
+        throw new Error(`Unexpected external fetch: ${targetUrl}`);
+      }) as typeof fetch;
+
+      const healthRes = await rpcCall(envWithOpenAi, "ollama_health", {}, token);
+      expect(healthRes.status).toBe(200);
+      expect(await healthRes.json()).toMatchObject({
+        ok: true,
+        provider: "openai",
+        active_model: "gpt-5.4-mini",
+        openai_key_configured: true,
+        models: ["gpt-5.4-mini", "gpt-4o-mini"],
+      });
+
+      const chatRes = await rpcCall(
+        envWithOpenAi,
+        "ai_chat",
+        { messages: [{ role: "user", content: "¿Qué stock hay?" }] },
+        token,
+      );
+      expect(chatRes.status).toBe(200);
+      expect(await chatRes.json()).toEqual({
+        reply: "Tienes 8 unidades de Router Industrial.",
+        model: "gpt-5.4-mini",
+        offline: false,
+      });
+      expect(capturedSystemPrompt).toContain("Router Industrial");
+
+      const streamRes = await worker.fetch(
+        new Request("https://crm.nix-0.com/api/ai/stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ messages: [{ role: "user", content: "Resume stock" }] }),
+        }),
+        envWithOpenAi,
+      );
+      expect(streamRes.status).toBe(200);
+      expect(streamRes.headers.get("Content-Type")).toContain("text/event-stream");
+      const sseBody = await streamRes.text();
+      expect(sseBody).toContain('data: {"content":"Router ","thinking":""}');
+      expect(sseBody).toContain('data: {"content":"Industrial en stock.","thinking":""}');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("supports full ChatGPT OAuth (PKCE connect -> encrypted D1 storage -> /v1/responses stream -> disconnect)", async () => {
+    const db = new FakeD1Database();
+    const envWithoutKey = makeEnv(db);
+
+    const loginRes = await rpcCall(envWithoutKey, "login", { username: "admin", pin: "1234" });
+    const { token } = (await loginRes.json()) as { token: string };
+
+    // Fail closed when encryption master key is absent
+    const noKeyConnect = await worker.fetch(
+      new Request("https://crm.nix-0.com/api/ai/openai/connect", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      envWithoutKey,
+    );
+    expect(noKeyConnect.status).toBe(503);
+
+    const envOAuth: Env = {
+      ...envWithoutKey,
+      HEXA_MASTER_ENCRYPTION_KEY: "test-encryption-secret-for-d1",
+      OPENAI_OAUTH_CLIENT_ID: "oaiapp_test_crm",
+    };
+
+    const statusBefore = await worker.fetch(
+      new Request("https://crm.nix-0.com/api/ai/openai/status", {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      envOAuth,
+    );
+    expect(statusBefore.status).toBe(200);
+    expect(await statusBefore.json()).toMatchObject({
+      connected: false,
+      mode: "registered",
+      client_id_configured: true,
+      encryption_key_configured: true,
+    });
+
+    const connectRes = await worker.fetch(
+      new Request("https://crm.nix-0.com/api/ai/openai/connect", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      envOAuth,
+    );
+    expect(connectRes.status).toBe(200);
+    const { authorization_url } = (await connectRes.json()) as { authorization_url: string };
+    const authUrl = new URL(authorization_url);
+    const state = authUrl.searchParams.get("state")!;
+    expect(authUrl.searchParams.get("scope")).toContain("chatgpt.tokens.use.direct");
+
+    const idTokenPayload = Buffer.from(
+      JSON.stringify({ email: "socio@empresa.es", sub: "acct_1" }),
+    ).toString("base64url");
+    const mockIdToken = `${Buffer.from('{"alg":"none"}').toString("base64url")}.${idTokenPayload}.sig`;
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const target = String(input);
+        if (target === "https://auth.openai.com/api/accounts/oauth/token") {
+          return Response.json({
+            access_token: "chatgpt-oauth-secret-access",
+            refresh_token: "chatgpt-oauth-secret-refresh",
+            expires_in: 3600,
+            scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+            id_token: mockIdToken,
+          });
+        }
+        if (target === "https://api.openai.com/v1/models") {
+          expect((init?.headers as Record<string, string>)?.Authorization).toBe(
+            "Bearer chatgpt-oauth-secret-access",
+          );
+          return Response.json({
+            models: [{ slug: "gpt-5.4-mini", visibility: "list" }],
+          });
+        }
+        if (target === "https://api.openai.com/v1/responses") {
+          const payload = JSON.parse(String(init?.body ?? "{}")) as {
+            instructions?: string;
+            store?: boolean;
+            stream?: boolean;
+          };
+          expect(payload.store).toBe(false);
+          expect(payload.stream).toBe(true);
+          expect(payload.instructions).toContain("Router Industrial");
+          const enc = new TextEncoder();
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(
+                  enc.encode(
+                    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"ChatGPT OAuth listo"}\n\n',
+                  ),
+                );
+                controller.enqueue(enc.encode('event: response.completed\ndata: {"type":"response.completed"}\n\n'));
+                controller.close();
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "text/event-stream" } },
+          );
+        }
+        if (target === "https://auth.openai.com/api/accounts/oauth/revoke") {
+          return new Response("", { status: 200 });
+        }
+        throw new Error(`Unexpected external fetch: ${target}`);
+      }) as typeof fetch;
+
+      const callbackRes = await worker.fetch(
+        new Request(`https://crm.nix-0.com/api/ai/openai/callback?state=${encodeURIComponent(state)}&code=code-ok`),
+        envOAuth,
+      );
+      expect(callbackRes.status).toBe(200);
+      expect(await callbackRes.text()).toContain("hexa-openai-oauth");
+
+      // Encrypted D1 row must never contain raw tokens in plaintext
+      expect(db.openaiOAuthConnections).toHaveLength(1);
+      const storedCipher = String(db.openaiOAuthConnections[0].token_ciphertext);
+      expect(storedCipher.startsWith("v1.")).toBe(true);
+      expect(storedCipher).not.toContain("chatgpt-oauth-secret-access");
+      expect(storedCipher).not.toContain("chatgpt-oauth-secret-refresh");
+
+      const statusAfter = await worker.fetch(
+        new Request("https://crm.nix-0.com/api/ai/openai/status", {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        envOAuth,
+      );
+      expect(await statusAfter.json()).toMatchObject({
+        connected: true,
+        account_email: "socio@empresa.es",
+        has_direct_plan_scope: true,
+      });
+
+      const healthRes = await rpcCall(envOAuth, "ollama_health", {}, token);
+      expect(await healthRes.json()).toMatchObject({
+        ok: true,
+        provider: "openai_oauth",
+        openai_oauth_connected: true,
+        openai_oauth_email: "socio@empresa.es",
+      });
+
+      const streamRes = await worker.fetch(
+        new Request("https://crm.nix-0.com/api/ai/stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ messages: [{ role: "user", content: "¿Todo bien?" }] }),
+        }),
+        envOAuth,
+      );
+      expect(streamRes.status).toBe(200);
+      expect(await streamRes.text()).toContain('data: {"content":"ChatGPT OAuth listo","thinking":""}');
+
+      const discRes = await worker.fetch(
+        new Request("https://crm.nix-0.com/api/ai/openai/disconnect", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        envOAuth,
+      );
+      expect(discRes.status).toBe(200);
+      expect(db.openaiOAuthConnections).toHaveLength(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
