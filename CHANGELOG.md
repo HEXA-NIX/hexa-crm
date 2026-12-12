@@ -9,6 +9,10 @@ y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+### Changed
+
+- CI y el despliegue estable de Cloudflare validan el Worker con D1 local antes de aplicar migraciones remotas o publicar el Worker.
+
 ---
 
 ## [0.5.0] — 2026-12-11
