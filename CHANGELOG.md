@@ -9,6 +9,10 @@ y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+### Security
+
+- Actualiza DOMPurify a 3.5.1 para corregir los avisos detectados por la auditoría de dependencias de producción.
+
 ---
 
 ## [0.5.0] — 2026-12-11
