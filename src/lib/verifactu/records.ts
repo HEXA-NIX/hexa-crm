@@ -1,5 +1,5 @@
-import { sha256HexSync } from "$lib/auth/pin";
-import type { FiscalProfile, Invoice, VerifactuMode, VerifactuRecord, VerifactuRecordStatus, VerifactuRecordType } from "$lib/types";
+import { sha256HexSync } from "../auth/pin";
+import type { FiscalProfile, Invoice, VerifactuMode, VerifactuRecord, VerifactuRecordStatus, VerifactuRecordType } from "../types";
 
 const TEST_QR_BASE = "https://prewww2.aeat.es/wlpl/TIKE-CONT/ValidarQR";
 const PRODUCTION_QR_BASE = "https://www2.agenciatributaria.gob.es/wlpl/TIKE-CONT/ValidarQR";

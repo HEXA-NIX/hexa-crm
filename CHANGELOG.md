@@ -9,6 +9,17 @@ y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+### Added
+
+- **Paridad completa `v0.5.0` en Cloudflare Workers + D1 (`workers/cloudflare/`):**
+  - Implementa los 111 comandos RPC de `hexa-crm` en el Worker (`auth_companies`, `inventory_sales`, `finance`, `work_portal`, `integrations` y `ai`), cubriendo Proyectos, Trabajo y subtareas, Portal de cliente aislado (`cliente`), Facturación emitida y recibida, Presupuestos, preparación local VERI\*FACTU, Gastos con reanálisis IA (`reanalyze_expense_document`), Perfil fiscal y borrador del Modelo 303, Personal y nóminas, Plugins (`stripe_mcp`, `google_drive`), WhatsApp (GOWA), Multiempresa/resumen de grupo y Copias de seguridad por tenant.
+  - Añade la migración aditiva D1 `workers/cloudflare/migrations/0006_v050_parity.sql` (preservando filas y claves foráneas existentes en producción al ampliar `users` y `sales`).
+  - Añade endpoints nativos en el Worker para Google Drive OAuth + subida hasta 20 MB (`/api/storage/google-drive/*`) y recepción/webhook de WhatsApp (`/api/whatsapp/upload/:token`, `/api/whatsapp/webhook`).
+
+### Fixed
+
+- Conecta `reanalyze_expense_document` en `/api/rpc` (`src/routes/api/rpc/+server.ts`) además del Worker Cloudflare, y corrige el cálculo neto de caja (`get_cash_balance`) y devoluciones parciales (`vat_summary`, `dashboard_stats`) en D1.
+
 ---
 
 ## [0.5.0] — 2026-12-11
@@ -250,7 +261,8 @@ Primera release pública (tag `v0.1.0`).
 
 ---
 
-[Unreleased]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.3.2...v0.3.3
