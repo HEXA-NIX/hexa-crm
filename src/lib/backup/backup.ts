@@ -2,7 +2,7 @@
  * Versioned full-store backup / restore (browser localStorage path).
  * Pure helpers — no DOM side effects — for testable integrity.
  */
-import { sha256Hex as credentialSha256Hex } from "$lib/auth/pin";
+import { sha256Hex as credentialSha256Hex } from "../auth/pin";
 
 export const BACKUP_FORMAT = "hexa-crm-backup" as const;
 /** Pre-rename format still accepted on restore. */

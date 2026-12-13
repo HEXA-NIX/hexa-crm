@@ -1,4 +1,4 @@
-import type { FiscalProfile, FiscalTaxSetup, TaxModelDefinition } from "$lib/types";
+import type { FiscalProfile, FiscalTaxSetup, TaxModelDefinition } from "../types";
 
 export const DEFAULT_TAX_SETUP: FiscalTaxSetup = {
   tax_residency: "spain",

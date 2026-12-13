@@ -3,7 +3,7 @@ import type {
   ProjectManagement,
   WorkItem,
   WorkProject,
-} from "$lib/types";
+} from "../types";
 
 export const EMPTY_PROJECT_MANAGEMENT: ProjectManagement = {
   lead_id: null,
