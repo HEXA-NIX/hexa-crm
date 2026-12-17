@@ -1,4 +1,4 @@
-import type { ExpenseDocumentInput } from "$lib/types";
+import type { ExpenseDocumentInput } from "../types";
 
 /** Lightweight first-pass extraction used before a vision provider is configured. */
 export function extractExpenseHints(text: string): Partial<ExpenseDocumentInput> {
