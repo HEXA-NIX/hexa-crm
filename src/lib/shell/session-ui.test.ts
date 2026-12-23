@@ -55,6 +55,19 @@ describe("session logout UI (#9)", () => {
     expect(css).toMatch(/\.app-main\s*\{[^}]*position:\s*relative[^}]*z-index:\s*0/s);
     expect(css).toMatch(/\.app-header-master-menu\s*\{[^}]*z-index:\s*120/s);
   });
+
+  it("exposes company switcher and Nueva empresa action directly in the header for admins", () => {
+    const select = readFileSync(resolve(__dirname, "../components/Select.svelte"), "utf8");
+    const ajustes = readFileSync(resolve(__dirname, "../../routes/ajustes/+page.svelte"), "utf8");
+    expect(layout).toContain("$isAdmin");
+    expect(layout).toContain("data-header-create-company");
+    expect(layout).toContain("Nueva empresa");
+    expect(layout).toContain("data-master-create-company");
+    expect(layout).toContain("CreateCompanyModal");
+    expect(select).toContain("select-footer");
+    expect(select).toContain("footer?: Snippet");
+    expect(ajustes).toContain("CreateCompanyModal");
+  });
 });
 
 describe("shell Spanish commerce copy (#12)", () => {

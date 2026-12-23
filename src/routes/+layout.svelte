@@ -6,6 +6,7 @@
   import ConfirmDialogHost from "$lib/components/ConfirmDialogHost.svelte";
   import Button from "$lib/components/Button.svelte";
   import Select from "$lib/components/Select.svelte";
+  import CreateCompanyModal from "$lib/components/CreateCompanyModal.svelte";
   import LoginScreen from "$lib/components/LoginScreen.svelte";
   import MarketingLanding from "$lib/components/MarketingLanding.svelte";
   import ForcePasswordChange from "$lib/components/ForcePasswordChange.svelte";
@@ -21,6 +22,7 @@
     markSessionReady,
     mustChangePassword,
     activeCompany,
+    isAdmin,
     idleTimeoutMinutes,
     setIdleTimeoutMinutes,
   } from "$lib/stores/session";
@@ -40,6 +42,7 @@
   let masterExpanded = $state(false);
   let masterMenuOpen = $state(false);
   let masterOwnCompanies = $state<import("$lib/types").Company[]>([]);
+  let createCompanyOpen = $state(false);
   let showOnboarding = $state(false);
   // El chat (y marked) no forma parte del camino login → TPV.
   let AiDrawer = $state<Component | null>(null);
@@ -323,6 +326,18 @@
     }
   }
 
+  async function onCompanyCreated() {
+    masterMenuOpen = false;
+    if (typeof window !== "undefined") {
+      const current = new URL(window.location.href);
+      const isProjectDetail = /^\/proyectos\/[^/]+$/.test(current.pathname);
+      const destination = isProjectDetail
+        ? "/proyectos"
+        : `${current.pathname}${current.search}${current.hash}`;
+      window.location.assign(destination);
+    }
+  }
+
   async function showOwnCompanies() {
     if (switchingCompany) return;
     switchingCompany = true;
@@ -432,7 +447,7 @@
           </div>
         </div>
         <div class="app-header-actions flex shrink-0 items-center gap-1.5 sm:gap-2.5">
-          {#if $session.companies.length > 1 || $session.user?.is_master}
+          {#if $session.companies.length > 1 || $session.user?.is_master || $isAdmin}
             <div class="app-header-company hidden min-w-0 sm:block" data-company-switcher>
               <div class="mb-1 flex items-center justify-between gap-2">
                 <p class="m-0 text-[0.52rem] font-bold uppercase tracking-[0.16em] text-[var(--color-muted-dim)]">Empresa activa</p>
@@ -450,7 +465,26 @@
                   </button>
                 {/if}
               </div>
-              {#if $session.companies.length > 1}
+              {#snippet createCompanyFooter(close: () => void)}
+                <button
+                  type="button"
+                  class="select-option header-company-create-option flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm transition"
+                  data-header-create-company
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    close();
+                    masterMenuOpen = false;
+                    createCompanyOpen = true;
+                  }}
+                >
+                  <span class="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-purple-400/35 bg-purple-500/15 text-base font-semibold text-[var(--color-purple-bright)]" aria-hidden="true">+</span>
+                  <span class="min-w-0 flex-1">
+                    <span class="block font-semibold text-[var(--color-purple-bright)]">Nueva empresa</span>
+                    <span class="block truncate text-[11px] text-[var(--color-muted-dim)]">Crear y activar en este usuario</span>
+                  </span>
+                </button>
+              {/snippet}
+              {#if $session.companies.length > 1 || ($isAdmin && $session.companies.length >= 1)}
                 <Select
                   class="header-company-select"
                   showSelectedHint
@@ -461,12 +495,26 @@
                     hint: `${company.code} · HEXA CRM`,
                     icon: company.logo_data_url || "/logo-mark.svg",
                   }))}
+                  footer={$isAdmin ? createCompanyFooter : undefined}
                   disabled={switchingCompany}
                   onvaluechange={onCompanyChange}
                 />
               {:else if $activeCompany}
                 <strong class="block truncate text-xs font-medium text-[var(--color-text)]">{$activeCompany.trade_name}</strong>
                 <small class="text-[0.55rem] font-bold tracking-[0.12em] text-[var(--color-purple)]">{$activeCompany.code} · HEXA CRM</small>
+              {:else if $isAdmin}
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1.5 rounded-lg border border-purple-400/35 bg-purple-500/15 px-2.5 py-1.5 text-xs font-semibold text-[var(--color-purple-bright)] transition hover:bg-purple-500/25"
+                  data-header-create-company
+                  onclick={() => {
+                    masterMenuOpen = false;
+                    createCompanyOpen = true;
+                  }}
+                >
+                  <span aria-hidden="true">+</span>
+                  <span>Nueva empresa</span>
+                </button>
               {:else}
                 <strong class="block truncate text-xs font-medium text-amber-200">Sin empresa asignada</strong>
               {/if}
@@ -491,6 +539,20 @@
                       {/if}
                     </button>
                   {/each}
+                  {#if $isAdmin}
+                    <button
+                      type="button"
+                      class="create-company"
+                      data-master-create-company
+                      onclick={() => {
+                        masterMenuOpen = false;
+                        createCompanyOpen = true;
+                      }}
+                    >
+                      <span><strong>+ Nueva empresa</strong></span>
+                      <em>Crear</em>
+                    </button>
+                  {/if}
                   <button type="button" class="own-view" data-master-own-companies onclick={showOwnCompanies}>
                     <span><strong>← Solo mis empresas</strong></span>
                     <em>Asignadas</em>
@@ -547,6 +609,7 @@
     </div>
   </div>
 
+  <CreateCompanyModal bind:open={createCompanyOpen} oncreated={onCompanyCreated} />
   {#if AiDrawer}
     <AiDrawer />
   {/if}

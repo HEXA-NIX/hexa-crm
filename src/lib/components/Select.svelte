@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from "svelte";
   import { fly } from "svelte/transition";
 
   export type SelectOption = {
@@ -18,6 +19,7 @@
     disabled = false,
     showSelectedHint = false,
     onvaluechange,
+    footer,
     class: className = "",
   }: {
     label?: string;
@@ -28,6 +30,7 @@
     disabled?: boolean;
     showSelectedHint?: boolean;
     onvaluechange?: (value: string) => void;
+    footer?: Snippet<[() => void]>;
     class?: string;
   } = $props();
 
@@ -46,7 +49,7 @@
     const margin = 12;
     const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - margin);
     const spaceAbove = Math.max(0, rect.top - margin);
-    const estimatedHeight = Math.min(240, Math.max(120, options.length * 52 + 12));
+    const estimatedHeight = Math.min(240, Math.max(120, options.length * 52 + 12 + (footer ? 56 : 0)));
     openUp = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
     const available = openUp ? spaceAbove : spaceBelow;
     menuMaxHeight = Math.max(120, Math.min(240, Math.floor(available || 240)));
@@ -178,6 +181,11 @@
         {/each}
         {#if options.length === 0}
           <li class="px-3 py-3 text-xs text-[var(--color-muted-dim)]">Sin opciones</li>
+        {/if}
+        {#if footer}
+          <li class="select-footer mt-1 border-t border-[var(--color-border)] pt-1" role="none">
+            {@render footer(() => { open = false; })}
+          </li>
         {/if}
       </ul>
     {/if}
