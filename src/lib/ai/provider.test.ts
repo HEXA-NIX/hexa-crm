@@ -4,6 +4,7 @@ import {
   DEFAULT_OPENAI_BASE_URL,
   DEFAULT_OPENAI_MODEL,
   normalizeAiProvider,
+  OPENAI_OAUTH_MISSING_DIRECT_SCOPE_MSG,
   runAiChat,
   sanitizeAiBaseUrl,
   resolveAiTarget,
@@ -313,5 +314,73 @@ describe("AI provider shared module (OpenAI + Ollama)", () => {
     );
     expect(capRes.status).toBe(502);
     expect(((await capRes.json()) as { error: string }).error).toContain("límite semanal");
+  });
+
+  it("blocks OAuth inference when chatgpt.tokens.use.direct scope is missing and falls back in auto mode", async () => {
+    const failIfCalled = async () => {
+      throw new Error("fetch must not be called with missing direct plan scope");
+    };
+
+    const blockedChat = await runAiChat(
+      {
+        aiProvider: "openai_oauth",
+        openaiOAuthAccessToken: "oauth-token-no-scope",
+        openaiOAuthConnected: true,
+        openaiOAuthHasDirectPlanScope: false,
+      },
+      "Eres Lucía",
+      [{ role: "user", content: "Hola" }],
+      failIfCalled as typeof fetch,
+    );
+    expect(blockedChat.offline).toBe(true);
+    expect(blockedChat.reply).toBe(OPENAI_OAUTH_MISSING_DIRECT_SCOPE_MSG);
+
+    const blockedStream = await streamAiChat(
+      {
+        aiProvider: "openai_oauth",
+        openaiOAuthAccessToken: "oauth-token-no-scope",
+        openaiOAuthConnected: true,
+        openaiOAuthHasDirectPlanScope: false,
+      },
+      "Eres Lucía",
+      [{ role: "user", content: "Hola" }],
+      failIfCalled as typeof fetch,
+    );
+    expect(blockedStream.status).toBe(503);
+    expect(((await blockedStream.json()) as { error: string }).error).toBe(
+      OPENAI_OAUTH_MISSING_DIRECT_SCOPE_MSG,
+    );
+
+    const autoApiKey = resolveAiTarget({
+      aiProvider: "auto",
+      openaiOAuthAccessToken: "oauth-token-no-scope",
+      openaiOAuthConnected: true,
+      openaiOAuthHasDirectPlanScope: false,
+      openaiApiKey: "sk-fallback",
+    });
+    expect(autoApiKey.provider).toBe("openai");
+    expect(autoApiKey.configured).toBe(true);
+
+    const autoOllama = resolveAiTarget({
+      aiProvider: "auto",
+      openaiOAuthAccessToken: "oauth-token-no-scope",
+      openaiOAuthConnected: true,
+      openaiOAuthHasDirectPlanScope: false,
+      ollamaUrl: "http://127.0.0.1:11434",
+    });
+    expect(autoOllama.provider).toBe("ollama");
+    expect(autoOllama.configured).toBe(true);
+
+    const autoNone = resolveAiTarget({
+      aiProvider: "auto",
+      openaiOAuthAccessToken: "oauth-token-no-scope",
+      openaiOAuthConnected: true,
+      openaiOAuthHasDirectPlanScope: false,
+    });
+    expect(autoNone.provider).toBe("openai_oauth");
+    expect(autoNone.configured).toBe(false);
+    if (autoNone.provider === "openai_oauth") {
+      expect(autoNone.openaiOAuthError).toBe(OPENAI_OAUTH_MISSING_DIRECT_SCOPE_MSG);
+    }
   });
 });

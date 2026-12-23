@@ -1,7 +1,7 @@
-import type { ExpenseDocument, FiscalProfile, Model303Bucket, Model303Draft, Sale, SaleLine } from "$lib/types";
-import type { VatRate } from "$lib/vat";
-import { countsInBusinessTotals } from "$lib/sales/cancel-sale";
-import { remainingLineAmounts } from "$lib/sales/partial-return";
+import type { ExpenseDocument, FiscalProfile, Model303Bucket, Model303Draft, Sale, SaleLine } from "../types";
+import type { VatRate } from "../vat";
+import { countsInBusinessTotals } from "../sales/cancel-sale";
+import { remainingLineAmounts } from "../sales/partial-return";
 
 const RATES: VatRate[] = [0, 4, 10, 21];
 

@@ -11,6 +11,33 @@ y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ---
 
+## [0.5.1] — 2026-12-23
+
+### Added
+
+- **Paridad completa `v0.5.0` en Cloudflare Workers + D1 (`workers/cloudflare/`):**
+  - Implementa los 111 comandos RPC de `hexa-crm` en el Worker (`auth_companies`, `inventory_sales`, `finance`, `work_portal`, `integrations` y `ai`), cubriendo Proyectos, Trabajo y subtareas, Portal de cliente aislado (`cliente`), Facturación emitida y recibida, Presupuestos, preparación local VERI\*FACTU, Gastos con reanálisis IA (`reanalyze_expense_document`), Perfil fiscal y borrador del Modelo 303, Personal y nóminas, Plugins (`stripe_mcp`, `google_drive`), WhatsApp (GOWA), Multiempresa/resumen de grupo y Copias de seguridad por tenant.
+  - Añade la migración aditiva D1 `workers/cloudflare/migrations/0006_v050_parity.sql` (preservando filas y claves foráneas existentes en producción al ampliar `users` y `sales`).
+  - Añade endpoints nativos en el Worker para Google Drive OAuth + subida hasta 20 MB (`/api/storage/google-drive/*`) y recepción/webhook de WhatsApp (`/api/whatsapp/upload/:token`, `/api/whatsapp/webhook`).
+- **Gates CI y release para Cloudflare D1:** añade el job `cloudflare-d1` en `.github/workflows/ci.yml` y la verificación `npm run test:d1-e2e` previa a `wrangler d1 migrations apply` en `.github/workflows/cloudflare-stable-release.yml` (ambos con Node 24).
+
+### Changed
+
+- Actualiza Node en CI (`.github/workflows/ci.yml`) y en el workflow de release Cloudflare a v24 para ejecutar las suites de paridad D1 con `node:sqlite`.
+- Actualiza dependencias npm compatibles (`vite` a `6.4.6`, `dompurify` a `3.5.2`, `@sveltejs/kit` a `2.70.4`, `@sveltejs/adapter-node` a `5.5.8`, `@sveltejs/adapter-static` a `3.0.11`) logrando **0 vulnerabilidades** en `npm audit --omit=dev`.
+- Actualiza crates Rust/Tauri en `src-tauri/Cargo.lock`: `rustls 0.23.49`, `rustls-webpki 0.103.17`, `rustix 1.1.7`, `quinn-proto 0.11.19`, `quinn-udp 0.5.16`, `url 2.5.9`, `form_urlencoded 1.2.3`, `cookie 0.18.4`, `serde_json 1.0.157` y `libc 0.2.192`.
+
+### Security
+
+- **Vite RCE y exposición de red en desarrollo (#110):** actualiza `vite` a `>=6.4.6`, cambia el bind por defecto en `vite.config.js` de `0.0.0.0` a `127.0.0.1` (manteniendo `TAURI_DEV_HOST` opt-in) y añade prueba de regresión `src/lib/security/dev-server-config.test.ts`.
+- **OIDC `id_token` y scope directo de ChatGPT OAuth (#108):** sustituye `decodeJwtPayloadUnsafe` por verificación criptográfica Web Crypto vía JWKS/discovery (`RS256/384/512`, `ES256/384/512`), valida `iss`, `aud`, `exp`, `nbf`, `iat`, `sub`, `nonce` y `client_id` estricto en Worker D1 y PostgreSQL, bloquea inferencia OAuth si falta `chatgpt.tokens.use.direct` (con fallback seguro en modo `auto`) y envía `token_type_hint` en `revokeOpenAiToken`.
+
+### Fixed
+
+- Conecta `reanalyze_expense_document` en `/api/rpc` (`src/routes/api/rpc/+server.ts`) además del Worker Cloudflare, y corrige el cálculo neto de caja (`get_cash_balance`) y devoluciones parciales (`vat_summary`, `dashboard_stats`) en D1.
+
+---
+
 ## [0.5.0] — 2026-12-11
 
 ### Added
@@ -250,7 +277,9 @@ Primera release pública (tag `v0.1.0`).
 
 ---
 
-[Unreleased]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/HEXA-NIX/hexa-crm/compare/v0.3.2...v0.3.3

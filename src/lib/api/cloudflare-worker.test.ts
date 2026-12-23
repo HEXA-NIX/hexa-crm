@@ -155,6 +155,14 @@ class FakeD1Database implements D1Database {
       },
       all: async <T = Row>() => (await db.execute(query, values)) as D1Result<T>,
       run: async <T = Row>() => (await db.execute(query, values)) as D1Result<T>,
+      raw: async <T = unknown[]>(options?: { columnNames?: boolean }) => {
+        const res = await db.execute(query, values);
+        const rows = res.results;
+        if (options?.columnNames && rows.length > 0) {
+          return [Object.keys(rows[0]!), ...rows.map((r) => Object.values(r))] as T[];
+        }
+        return rows.map((r) => Object.values(r)) as T[];
+      },
     });
     return stmt([]);
   }
@@ -177,6 +185,9 @@ class FakeD1Database implements D1Database {
     if (sql.startsWith("SELECT * FROM users WHERE username=?")) {
       const user = this.users.find((u) => u.username === params[0] && u.active === 1);
       return { results: user ? [user] : [], success: true, meta: {} };
+    }
+    if (sql === "SELECT * FROM companies WHERE active = 1 ORDER BY id") {
+      return { results: this.companies.filter((c) => c.active === 1), success: true, meta: {} };
     }
     if (sql.startsWith("SELECT c.* FROM companies c JOIN company_members m ON m.company_id=c.id WHERE m.user_id=?")) {
       const uid = Number(params[0]);
@@ -277,13 +288,41 @@ class FakeD1Database implements D1Database {
       const cid = Number(params[0]);
       const today = new Date().toISOString().slice(0, 10);
       const rows = this.sales.filter(
-        (s) => s.company_id === cid && s.status === "completed" && String(s.sold_at ?? "").slice(0, 10) === today,
+        (s) =>
+          s.company_id === cid &&
+          (s.status === "completed" || s.status === "partially_returned") &&
+          String(s.sold_at ?? "").slice(0, 10) === today,
       );
       return {
         results: [
           {
-            sales_today_cents: rows.reduce((sum, s) => sum + Number(s.total_cents ?? 0), 0),
+            sales_today_cents: rows.reduce(
+              (sum, s) => sum + Number(s.total_cents ?? 0) - Number(s.refunded_cents ?? 0),
+              0,
+            ),
             sales_today_count: rows.length,
+          },
+        ],
+        success: true,
+        meta: {},
+      };
+    }
+    if (sql.includes("AS sales_yesterday_cents")) {
+      const cid = Number(params[0]);
+      const yesterday = new Date(Date.now() - 86400_000).toISOString().slice(0, 10);
+      const rows = this.sales.filter(
+        (s) =>
+          s.company_id === cid &&
+          (s.status === "completed" || s.status === "partially_returned") &&
+          String(s.sold_at ?? "").slice(0, 10) === yesterday,
+      );
+      return {
+        results: [
+          {
+            sales_yesterday_cents: rows.reduce(
+              (sum, s) => sum + Number(s.total_cents ?? 0) - Number(s.refunded_cents ?? 0),
+              0,
+            ),
           },
         ],
         success: true,
@@ -294,12 +333,18 @@ class FakeD1Database implements D1Database {
       const cid = Number(params[0]);
       const month = new Date().toISOString().slice(0, 7);
       const rows = this.sales.filter(
-        (s) => s.company_id === cid && s.status === "completed" && String(s.sold_at ?? "").slice(0, 7) === month,
+        (s) =>
+          s.company_id === cid &&
+          (s.status === "completed" || s.status === "partially_returned") &&
+          String(s.sold_at ?? "").slice(0, 7) === month,
       );
       return {
         results: [
           {
-            sales_month_cents: rows.reduce((sum, s) => sum + Number(s.total_cents ?? 0), 0),
+            sales_month_cents: rows.reduce(
+              (sum, s) => sum + Number(s.total_cents ?? 0) - Number(s.refunded_cents ?? 0),
+              0,
+            ),
             sales_month_count: rows.length,
             vat_month_cents: rows.reduce((sum, s) => sum + Number(s.vat_cents ?? 0), 0),
             base_month_cents: rows.reduce((sum, s) => sum + Number(s.subtotal_cents ?? 0), 0),
@@ -405,7 +450,8 @@ class FakeD1Database implements D1Database {
     }
     if (
       sql.startsWith("SELECT * FROM products WHERE id = ? AND company_id = ?") ||
-      sql.startsWith("SELECT id, name, stock, price_cents, vat_rate, active, publication_status, sales_policy FROM products WHERE id = ? AND company_id = ?")
+      (sql.startsWith("SELECT id, name, stock, price_cents, vat_rate, active, publication_status, sales_policy") &&
+        sql.includes("FROM products WHERE id = ? AND company_id = ?"))
     ) {
       const row = this.products.find((p) => p.id === Number(params[0]) && p.company_id === Number(params[1]));
       return { results: row ? [row] : [], success: true, meta: {} };
@@ -417,8 +463,16 @@ class FakeD1Database implements D1Database {
     if (sql.startsWith("SELECT COUNT(*) AS count FROM sales WHERE sold_at >= ?")) {
       return { results: [{ count: this.sales.length }], success: true, meta: {} };
     }
+    if (sql.startsWith("SELECT COUNT(*) AS count FROM sales WHERE company_id = ? AND sold_at >= ?")) {
+      const cid = Number(params[0]);
+      return { results: [{ count: this.sales.filter((s) => s.company_id === cid).length }], success: true, meta: {} };
+    }
     if (sql.startsWith("SELECT id FROM sales WHERE number = ?")) {
       const row = this.sales.find((s) => s.number === params[0]);
+      return { results: row ? [{ id: row.id }] : [], success: true, meta: {} };
+    }
+    if (sql.startsWith("SELECT id FROM sales WHERE company_id = ? AND number = ?")) {
+      const row = this.sales.find((s) => s.company_id === Number(params[0]) && s.number === params[1]);
       return { results: row ? [{ id: row.id }] : [], success: true, meta: {} };
     }
     if (sql.startsWith("INSERT INTO sales (company_id, customer_id, number")) {
@@ -586,7 +640,7 @@ class FakeD1Database implements D1Database {
       });
       return { results: [], success: true, meta: { changes: 1 } };
     }
-    if (sql.startsWith("SELECT state, user_id, code_verifier, redirect_uri, client_id, ext_agent_host_id, expires_at FROM openai_oauth_states WHERE state = ?")) {
+    if (sql.startsWith("SELECT state, user_id, code_verifier, nonce, redirect_uri, client_id, ext_agent_host_id, expires_at FROM openai_oauth_states WHERE state = ?")) {
       const row = this.openaiOAuthStates.find((r) => r.state === String(params[0]));
       return { results: row ? [row] : [], success: true, meta: {} };
     }
@@ -1114,17 +1168,64 @@ describe("Cloudflare Worker D1 inventory & operator contract (Issue #89)", () =>
     const { authorization_url } = (await connectRes.json()) as { authorization_url: string };
     const authUrl = new URL(authorization_url);
     const state = authUrl.searchParams.get("state")!;
+    const nonce = authUrl.searchParams.get("nonce")!;
     expect(authUrl.searchParams.get("scope")).toContain("chatgpt.tokens.use.direct");
 
-    const idTokenPayload = Buffer.from(
-      JSON.stringify({ email: "socio@empresa.es", sub: "acct_1" }),
+    const rsaPair = await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"],
+    );
+    const rsaPubJwk = (await crypto.subtle.exportKey("jwk", rsaPair.publicKey)) as JsonWebKey & {
+      kid?: string;
+      use?: string;
+      alg?: string;
+    };
+    rsaPubJwk.kid = "cf-test-key";
+    rsaPubJwk.use = "sig";
+    rsaPubJwk.alg = "RS256";
+    const nowSec = Math.floor(Date.now() / 1000);
+    const headerB64 = Buffer.from(
+      JSON.stringify({ alg: "RS256", typ: "JWT", kid: "cf-test-key" }),
     ).toString("base64url");
-    const mockIdToken = `${Buffer.from('{"alg":"none"}').toString("base64url")}.${idTokenPayload}.sig`;
+    const idTokenPayload = Buffer.from(
+      JSON.stringify({
+        iss: "https://auth.openai.com",
+        aud: "oaiapp_test_crm",
+        email: "socio@empresa.es",
+        sub: "acct_1",
+        nonce,
+        iat: nowSec,
+        exp: nowSec + 300,
+      }),
+    ).toString("base64url");
+    const sigBytes = new Uint8Array(
+      await crypto.subtle.sign(
+        "RSASSA-PKCS1-v1_5",
+        rsaPair.privateKey,
+        new TextEncoder().encode(`${headerB64}.${idTokenPayload}`),
+      ),
+    );
+    const mockIdToken = `${headerB64}.${idTokenPayload}.${Buffer.from(sigBytes).toString("base64url")}`;
 
     const originalFetch = globalThis.fetch;
     try {
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const target = String(input);
+        if (target === "https://auth.openai.com/.well-known/openid-configuration") {
+          return Response.json({
+            issuer: "https://auth.openai.com",
+            jwks_uri: "https://auth.openai.com/.well-known/jwks.json",
+          });
+        }
+        if (target === "https://auth.openai.com/.well-known/jwks.json") {
+          return Response.json({ keys: [rsaPubJwk] });
+        }
         if (target === "https://auth.openai.com/api/accounts/oauth/token") {
           return Response.json({
             access_token: "chatgpt-oauth-secret-access",

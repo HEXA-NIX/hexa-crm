@@ -1,5 +1,5 @@
-import type { Company, Customer, FiscalProfile, Invoice, InvoiceInput, InvoiceLineInput, Sale, SaleLine } from "$lib/types";
-import { isVatRate } from "$lib/vat";
+import type { Company, Customer, FiscalProfile, Invoice, InvoiceInput, InvoiceLineInput, Sale, SaleLine } from "../types";
+import { isVatRate } from "../vat";
 
 export function buildManualInvoice(input: {
   id: number;
