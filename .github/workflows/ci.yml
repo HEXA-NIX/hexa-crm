@@ -3,7 +3,8 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, dev]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -45,3 +46,70 @@ jobs:
       - run: npm run test:d1-e2e
         env:
           WRANGLER_SEND_METRICS: "false"
+
+  rust-tauri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: Check Rust/Tauri paths
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run_rust=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only HEAD^1 HEAD -- src-tauri/ .github/workflows/ci.yml | grep -q .; then
+            echo "run_rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_rust=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Skip notice for web-only PRs
+        if: steps.changes.outputs.run_rust != 'true'
+        run: echo "No Rust/Tauri changes in this PR; skipping cargo check/test/audit."
+      - name: Install Linux Tauri system dependencies
+        if: steps.changes.outputs.run_rust == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.changes.outputs.run_rust == 'true'
+        with:
+          toolchain: "1.96.0"
+      - uses: Swatinem/rust-cache@v2
+        if: steps.changes.outputs.run_rust == 'true'
+        with:
+          workspaces: src-tauri
+      - name: Cache cargo-audit binary
+        id: cache-audit
+        if: steps.changes.outputs.run_rust == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: ${{ runner.os }}-cargo-audit-v1
+      - name: Install cargo-audit
+        if: steps.changes.outputs.run_rust == 'true' && steps.cache-audit.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --locked
+      - name: Verify Rust/Tauri build and tests
+        if: steps.changes.outputs.run_rust == 'true'
+        working-directory: src-tauri
+        run: |
+          cargo check --locked
+          cargo test --locked
+      - name: Run cargo audit
+        if: steps.changes.outputs.run_rust == 'true'
+        working-directory: src-tauri
+        # Reviewed 2026-12-23: ignore ONLY verified unmaintained transitive advisories
+        # from tauri-plugin-opener 2.7.3 -> zbus 5.18.0 (no upstream fix available).
+        # Vulnerability, unsound, and yanked advisories always fail CI.
+        run: >-
+          cargo audit --deny warnings
+          --ignore RUSTSEC-2026-0370
+          --ignore RUSTSEC-2026-0371
+          --ignore RUSTSEC-2026-0372

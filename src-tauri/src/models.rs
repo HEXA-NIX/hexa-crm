@@ -334,3 +334,61 @@ pub struct CreateInventoryMovementInput {
     pub notes: Option<String>,
     pub allow_negative_stock: Option<bool>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ProductInput, Settings};
+    use serde_json::Value;
+
+    #[test]
+    fn serde_json_rejects_deeply_nested_and_malformed_payloads_and_handles_non_ascii_keys() {
+        // Deeply nested JSON arrays/objects beyond serde_json default recursion limit (128)
+        // must fail cleanly without stack overflow (Issue #93 / RUSTSEC-2026-0649/0650/0659).
+        let deep_array = format!("{}{}", "[".repeat(256), "]".repeat(256));
+        assert!(serde_json::from_str::<Value>(&deep_array).is_err());
+
+        let deep_obj = format!("{}1{}", "{\"k\":".repeat(256), "}".repeat(256));
+        assert!(serde_json::from_str::<Value>(&deep_obj).is_err());
+
+        // Malformed / truncated / trailing-garbage payloads must return Err.
+        assert!(serde_json::from_str::<Value>("{\"café\": [1, 2,").is_err());
+        assert!(serde_json::from_str::<Value>("{\"añejo\": \"valor\"} trailing").is_err());
+
+        // Non-ASCII UTF-8 keys and values deserialize accurately into typed structs and Value.
+        let non_ascii_settings = r#"{
+            "shop_name": "Tienda Ñoño · Café €",
+            "ollama_model": "qwen3.5:4b",
+            "ollama_url": "http://127.0.0.1:11434",
+            "default_vat": 21,
+            "idle_timeout_minutes": 15,
+            "last_backup_at": null,
+            "monthly_economic_goals": {
+                "2026-12·campaña_ñ": 150000,
+                "日本語キー": 42000
+            }
+        }"#;
+        let parsed: Settings =
+            serde_json::from_str(non_ascii_settings).expect("valid non-ASCII settings JSON");
+        assert_eq!(parsed.shop_name, "Tienda Ñoño · Café €");
+        assert_eq!(
+            parsed.monthly_economic_goals.get("2026-12·campaña_ñ"),
+            Some(&150000)
+        );
+        assert_eq!(
+            parsed.monthly_economic_goals.get("日本語キー"),
+            Some(&42000)
+        );
+
+        let product_json = r#"{
+            "sku": "CAF-Ñ-01",
+            "name": "Café arábica €",
+            "cost_cents": 450,
+            "price_cents": 990,
+            "vat_rate": 10
+        }"#;
+        let prod: ProductInput =
+            serde_json::from_str(product_json).expect("valid non-ASCII product input");
+        assert_eq!(prod.sku, "CAF-Ñ-01");
+        assert_eq!(prod.name, "Café arábica €");
+    }
+}
