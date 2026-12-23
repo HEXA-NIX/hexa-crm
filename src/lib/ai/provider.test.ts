@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { OPENAI_OAUTH_PUBLIC_PAUSED_MSG } from "./openai-oauth";
 import {
   checkAiHealth,
   DEFAULT_OPENAI_BASE_URL,
@@ -382,5 +383,61 @@ describe("AI provider shared module (OpenAI + Ollama)", () => {
     if (autoNone.provider === "openai_oauth") {
       expect(autoNone.openaiOAuthError).toBe(OPENAI_OAUTH_MISSING_DIRECT_SCOPE_MSG);
     }
+  });
+
+  it("blocks OAuth inference when public SIWC is paused while preserving API key and Ollama fallbacks", async () => {
+    const failIfCalled = async () => {
+      throw new Error("fetch must not be called when public OAuth is paused");
+    };
+
+    const pausedChat = await runAiChat(
+      {
+        aiProvider: "openai_oauth",
+        openaiOAuthAccessToken: "oauth-token-1",
+        openaiOAuthConnected: true,
+        openaiOAuthPublicPaused: true,
+      },
+      "Eres Lucía",
+      [{ role: "user", content: "Hola" }],
+      failIfCalled as typeof fetch,
+    );
+    expect(pausedChat.offline).toBe(true);
+    expect(pausedChat.reply).toBe(OPENAI_OAUTH_PUBLIC_PAUSED_MSG);
+
+    const pausedStream = await streamAiChat(
+      {
+        aiProvider: "auto",
+        openaiOAuthAccessToken: "oauth-token-1",
+        openaiOAuthConnected: true,
+        openaiOAuthPublicPaused: true,
+      },
+      "Eres Lucía",
+      [{ role: "user", content: "Hola" }],
+      failIfCalled as typeof fetch,
+    );
+    expect(pausedStream.status).toBe(503);
+    expect(((await pausedStream.json()) as { error: string }).error).toBe(
+      OPENAI_OAUTH_PUBLIC_PAUSED_MSG,
+    );
+
+    const fallbackKey = resolveAiTarget({
+      aiProvider: "auto",
+      openaiOAuthAccessToken: "oauth-token-1",
+      openaiOAuthConnected: true,
+      openaiOAuthPublicPaused: true,
+      openaiApiKey: "sk-fallback",
+    });
+    expect(fallbackKey.provider).toBe("openai");
+    expect(fallbackKey.configured).toBe(true);
+
+    const fallbackOllama = resolveAiTarget({
+      aiProvider: "auto",
+      openaiOAuthAccessToken: "oauth-token-1",
+      openaiOAuthConnected: true,
+      openaiOAuthPublicPaused: true,
+      ollamaUrl: "http://127.0.0.1:11434",
+    });
+    expect(fallbackOllama.provider).toBe("ollama");
+    expect(fallbackOllama.configured).toBe(true);
   });
 });

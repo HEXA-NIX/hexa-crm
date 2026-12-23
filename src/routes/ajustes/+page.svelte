@@ -1217,19 +1217,26 @@
                 <div>
                   <p class="section-label">ChatGPT OAuth · tu suscripción</p>
                   <p class="mt-1 text-xs text-[var(--color-muted)]">
-                    Inicia sesión con tu cuenta de OpenAI (PKCE) sin pegar claves API. Usa el límite incluido en tu suscripción ChatGPT.
+                    Inicia sesión con tu cuenta de OpenAI (PKCE + OIDC) sin pegar claves API. Usa el límite incluido en tu suscripción ChatGPT.
                   </p>
                 </div>
-                <Badge tone={openaiOAuth?.connected ? "ok" : "warn"}>
-                  {openaiOAuth?.connected ? `Conectado${openaiOAuth.account_email ? ` · ${openaiOAuth.account_email}` : ""}` : "Sin conectar"}
-                </Badge>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  {#if openaiOAuth?.public_enabled === false}
+                    <span data-openai-oauth-public-badge>
+                      <Badge tone="warn">Pausado en dominio público</Badge>
+                    </span>
+                  {/if}
+                  <Badge tone={openaiOAuth?.connected ? "ok" : "warn"}>
+                    {openaiOAuth?.connected ? `Conectado${openaiOAuth.account_email ? ` · ${openaiOAuth.account_email}` : ""}` : "Sin conectar"}
+                  </Badge>
+                </div>
               </div>
 
               <div class="flex flex-wrap items-center gap-2">
                 <Button
                   variant="ai"
                   onclick={connectChatGptOAuth}
-                  disabled={openaiOAuthBusy || openaiOAuth?.mode === "needs_client_id" || openaiOAuth?.encryption_key_configured === false}
+                  disabled={openaiOAuthBusy || openaiOAuth?.public_enabled === false || openaiOAuth?.mode === "needs_client_id" || openaiOAuth?.encryption_key_configured === false}
                   data-openai-oauth-connect
                 >
                   {openaiOAuthBusy ? "Conectando…" : openaiOAuth?.connected ? "Reconectar con ChatGPT" : "Continuar con ChatGPT"}
@@ -1245,6 +1252,12 @@
                   </Button>
                 {/if}
               </div>
+
+              {#if openaiOAuth?.public_enabled === false}
+                <p class="mt-3 rounded-xl border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-100/90" data-openai-oauth-public-paused>
+                  {openaiOAuth.public_pause_reason || "Sign in with ChatGPT (OAuth) está pausado temporalmente en dominios públicos hasta confirmar la aprobación de la app OAuth por OpenAI. Usa OPENAI_API_KEY u Ollama como alternativa."}
+                </p>
+              {/if}
 
               {#if openaiOAuth?.connected && !openaiOAuth.has_direct_plan_scope}
                 <p class="mt-3 rounded-xl border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-100/90">
@@ -1279,6 +1292,39 @@
                   bind:value={settings.openai_oauth_client_id}
                   placeholder="oaiapp_... (automático en localhost)"
                 />
+              </div>
+
+              <div class="mt-3 rounded-xl border border-[var(--color-border)] bg-black/25 px-3 py-2.5 text-[11px] leading-relaxed text-[var(--color-muted)]" data-openai-oauth-privacy>
+                <p class="font-medium text-[var(--color-text)]">Privacidad, consentimiento y uso de tu suscripción</p>
+                <p class="mt-1">
+                  Tu vínculo con ChatGPT es individual por usuario del CRM (validado por identidad OIDC) y nunca se comparte entre usuarios. Las credenciales y el <code class="text-[var(--color-text)]">id_token</code> se almacenan cifrados con AES-256-GCM en el servidor; al conectar autorizas enviar las consultas del asistente y el contexto de la empresa activa a OpenAI (<code class="text-[var(--color-text)]">store: false</code>) y puedes revocar el acceso en cualquier momento pulsando <strong>Desconectar</strong>.
+                </p>
+                <div class="mt-2 flex flex-wrap gap-x-4 gap-y-1">
+                  <a
+                    href="https://chatgpt.com/#settings"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="text-[var(--color-purple-bright)] underline decoration-purple-400/40 underline-offset-2 hover:text-purple-200"
+                  >
+                    Consultar uso y límites en ChatGPT
+                  </a>
+                  <a
+                    href="https://openai.com/policies/sign-in-with-chatgpt-terms/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="text-[var(--color-purple-bright)] underline decoration-purple-400/40 underline-offset-2 hover:text-purple-200"
+                  >
+                    Términos de Sign in with ChatGPT
+                  </a>
+                  <a
+                    href="https://developers.openai.com/siwc/token-sharing-open-source/sign-in"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="text-[var(--color-purple-bright)] underline decoration-purple-400/40 underline-offset-2 hover:text-purple-200"
+                  >
+                    Guía técnica SIWC de OpenAI
+                  </a>
+                </div>
               </div>
 
               {#if openaiOAuthError}

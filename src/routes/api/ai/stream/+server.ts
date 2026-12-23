@@ -1,5 +1,7 @@
 import type { RequestHandler } from "@sveltejs/kit";
+import * as env from "$app/env/private";
 import { postgresApi } from "$lib/api/postgres-db";
+import { isOpenAiOAuthAllowedForOrigin } from "$lib/ai/openai-oauth";
 import {
   buildCrmSystemPrompt,
   DEFAULT_OPENAI_BASE_URL,
@@ -34,7 +36,7 @@ function toolArguments(value: unknown): Record<string, unknown> {
   return {};
 }
 
-export const POST: RequestHandler = async ({ request }) => {
+export const POST: RequestHandler = async ({ request, url: requestUrl }) => {
   const authHeader = request.headers.get("Authorization");
   let token: string | null = null;
   if (authHeader && authHeader.startsWith("Bearer ")) {
@@ -59,13 +61,18 @@ export const POST: RequestHandler = async ({ request }) => {
       });
     }
 
-    const [settings, stats, products, sales, oauth] = await Promise.all([
-      postgresApi.get_settings(token),
+    const settings = await postgresApi.get_settings(token);
+    const configuredClientId = (settings.openai_oauth_client_id || process.env.OPENAI_OAUTH_CLIENT_ID || "").trim();
+    const [stats, products, sales, oauth] = await Promise.all([
       postgresApi.dashboard_stats(token),
       postgresApi.list_products(true, token),
       postgresApi.list_sales(token),
-      postgresApi.get_user_openai_oauth_state(me.id),
+      postgresApi.get_user_openai_oauth_state(me.id, configuredClientId),
     ]);
+    const oauthAllowed = isOpenAiOAuthAllowedForOrigin(
+      requestUrl,
+      env.OPENAI_OAUTH_PUBLIC_ENABLED || process.env.OPENAI_OAUTH_PUBLIC_ENABLED,
+    );
 
     const aiConfig: AiProviderConfig = {
       aiProvider: settings.ai_provider ?? "auto",
@@ -73,6 +80,7 @@ export const POST: RequestHandler = async ({ request }) => {
       openaiOAuthEmail: oauth.account_email || null,
       openaiOAuthConnected: oauth.connected && !oauth.error && Boolean(oauth.access_token),
       openaiOAuthHasDirectPlanScope: oauth.has_direct_plan_scope,
+      openaiOAuthPublicPaused: !oauthAllowed,
       openaiOAuthError: oauth.error || null,
       openaiApiKey: process.env.OPENAI_API_KEY,
       openaiBaseUrl: settings.openai_base_url || process.env.OPENAI_BASE_URL || DEFAULT_OPENAI_BASE_URL,

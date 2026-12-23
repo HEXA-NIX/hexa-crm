@@ -637,6 +637,8 @@ export type OpenAiOAuthStatus = {
   client_id_configured: boolean;
   mode: "registered" | "dynamic" | "needs_client_id";
   encryption_key_configured: boolean;
+  public_enabled?: boolean;
+  public_pause_reason?: string;
 };
 
 export type Settings = {

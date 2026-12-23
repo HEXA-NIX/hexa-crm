@@ -23,17 +23,25 @@ function runWrangler(args, input = "y\n") {
 function verifyUpgradePreservation() {
   rmSync(UPGRADE_DIR, { recursive: true, force: true });
   const preMigDir = path.join(UPGRADE_DIR, "migrations_pre");
+  const midMigDir = path.join(UPGRADE_DIR, "migrations_0006");
   const prePersistDir = path.join(UPGRADE_DIR, "persist");
   const preConfigPath = path.join(UPGRADE_DIR, "wrangler.pre.jsonc");
+  const midConfigPath = path.join(UPGRADE_DIR, "wrangler.0006.jsonc");
   mkdirSync(preMigDir, { recursive: true });
+  mkdirSync(midMigDir, { recursive: true });
   mkdirSync(prePersistDir, { recursive: true });
 
   try {
-    const migFiles = readdirSync("workers/cloudflare/migrations")
-      .filter((f) => f.endsWith(".sql") && !f.startsWith("0006_"))
+    const allMigFiles = readdirSync("workers/cloudflare/migrations")
+      .filter((f) => f.endsWith(".sql"))
       .sort();
-    for (const file of migFiles) {
-      copyFileSync(path.join("workers/cloudflare/migrations", file), path.join(preMigDir, file));
+    for (const file of allMigFiles) {
+      if (!file.startsWith("0006_") && !file.startsWith("0007_")) {
+        copyFileSync(path.join("workers/cloudflare/migrations", file), path.join(preMigDir, file));
+      }
+      if (!file.startsWith("0007_")) {
+        copyFileSync(path.join("workers/cloudflare/migrations", file), path.join(midMigDir, file));
+      }
     }
     writeFileSync(
       preConfigPath,
@@ -46,6 +54,21 @@ function verifyUpgradePreservation() {
             database_name: "hexa-crm",
             database_id: "6b0b92b5-ffb5-4306-952b-d0812cec39f9",
             migrations_dir: preMigDir,
+          },
+        ],
+      }),
+    );
+    writeFileSync(
+      midConfigPath,
+      JSON.stringify({
+        name: "hexa-crm-0006-upgrade-check",
+        compatibility_date: "2026-07-30",
+        d1_databases: [
+          {
+            binding: "DB",
+            database_name: "hexa-crm",
+            database_id: "6b0b92b5-ffb5-4306-952b-d0812cec39f9",
+            migrations_dir: midMigDir,
           },
         ],
       }),
@@ -97,6 +120,19 @@ function verifyUpgradePreservation() {
       "apply",
       "hexa-crm",
       "--config",
+      midConfigPath,
+      "--local",
+      "--persist-to",
+      prePersistDir,
+    ]);
+
+    // Apply 0007 on top of 0001..0006
+    runWrangler([
+      "d1",
+      "migrations",
+      "apply",
+      "hexa-crm",
+      "--config",
       "workers/cloudflare/wrangler.jsonc",
       "--local",
       "--persist-to",
@@ -122,7 +158,7 @@ function verifyUpgradePreservation() {
     const fkJson = JSON.parse(fkRaw);
     const fkRows = fkJson?.[0]?.results ?? [];
     if (fkRows.length !== 0) {
-      throw new Error(`PRAGMA foreign_key_check non-empty after 0006 upgrade: ${JSON.stringify(fkRows)}`);
+      throw new Error(`PRAGMA foreign_key_check non-empty after 0006/0007 upgrade: ${JSON.stringify(fkRows)}`);
     }
 
     const countsRaw = runWrangler(
@@ -137,7 +173,7 @@ function verifyUpgradePreservation() {
         prePersistDir,
         "--json",
         "--command",
-        "SELECT (SELECT COUNT(*) FROM users) AS users_c, (SELECT COUNT(*) FROM company_members) AS members_c, (SELECT COUNT(*) FROM sessions) AS sessions_c, (SELECT COUNT(*) FROM openai_oauth_states) AS states_c, (SELECT COUNT(*) FROM openai_oauth_connections) AS conns_c, (SELECT actor_id FROM inventory_movements WHERE id = 1) AS inv_actor, (SELECT COUNT(*) FROM sales) AS sales_c, (SELECT COUNT(*) FROM sale_lines) AS lines_c, (SELECT sale_id FROM cash_movements WHERE id = 1) AS cash_sale;",
+        "SELECT (SELECT COUNT(*) FROM users) AS users_c, (SELECT COUNT(*) FROM company_members) AS members_c, (SELECT COUNT(*) FROM sessions) AS sessions_c, (SELECT COUNT(*) FROM openai_oauth_states) AS states_c, (SELECT COUNT(*) FROM openai_oauth_connections) AS conns_c, (SELECT id_token_ciphertext FROM openai_oauth_connections WHERE user_id = 1 AND client_id = 'cid') AS oauth_id_tok, (SELECT actor_id FROM inventory_movements WHERE id = 1) AS inv_actor, (SELECT COUNT(*) FROM sales) AS sales_c, (SELECT COUNT(*) FROM sale_lines) AS lines_c, (SELECT sale_id FROM cash_movements WHERE id = 1) AS cash_sale;",
       ],
       "",
     );
@@ -149,14 +185,37 @@ function verifyUpgradePreservation() {
       Number(counts.sessions_c) !== 1 ||
       Number(counts.states_c) !== 1 ||
       Number(counts.conns_c) !== 1 ||
+      counts.oauth_id_tok !== "" ||
       Number(counts.inv_actor) !== 1 ||
       Number(counts.sales_c) !== 1 ||
       Number(counts.lines_c) !== 1 ||
       Number(counts.cash_sale) !== 1
     ) {
-      throw new Error(`0001..0005 -> 0006 upgrade lost seeded data/FKs: ${JSON.stringify(counts)}`);
+      throw new Error(`0001..0005 -> 0006 -> 0007 upgrade lost seeded data/FKs: ${JSON.stringify(counts)}`);
     }
-    console.log("0001..0005 -> 0006 upgrade preservation check PASSED:", JSON.stringify(counts));
+
+    // Verify composite PK (user_id, client_id) after 0007 allows distinct client_ids per user
+    const compositePkRaw = runWrangler(
+      [
+        "d1",
+        "execute",
+        "hexa-crm",
+        "--config",
+        "workers/cloudflare/wrangler.jsonc",
+        "--local",
+        "--persist-to",
+        prePersistDir,
+        "--json",
+        "--command",
+        "INSERT INTO openai_oauth_connections (user_id, client_id, token_ciphertext, id_token_ciphertext, expires_at) VALUES (1, 'cid_2', 'v1.cipher2', 'v1.id2', 9999999999999); SELECT COUNT(*) AS conns_c FROM openai_oauth_connections WHERE user_id = 1;",
+      ],
+      "",
+    );
+    const compositeCount = Number(JSON.parse(compositePkRaw)?.[1]?.results?.[0]?.conns_c ?? 0);
+    if (compositeCount !== 2) {
+      throw new Error(`0007 composite PK (user_id, client_id) check failed: count=${compositeCount}`);
+    }
+    console.log("0001..0005 -> 0006 -> 0007 upgrade preservation check PASSED:", JSON.stringify(counts));
   } finally {
     rmSync(UPGRADE_DIR, { recursive: true, force: true });
   }

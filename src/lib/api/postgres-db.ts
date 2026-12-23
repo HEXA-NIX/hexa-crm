@@ -19,7 +19,11 @@ import {
   createOpenAiAuthorization,
   exchangeOpenAiCode,
   hasDirectPlanScope,
+  isOpenAiOAuthAllowedForOrigin,
+  isOpenAiOAuthPublicEnabled,
   OPENAI_OAUTH_DYNAMIC_CLIENT_ID,
+  OPENAI_OAUTH_PUBLIC_PAUSED_MSG,
+  OpenAiOAuthValidationError,
   refreshOpenAiToken,
   resolveOpenAiOAuthClient,
   revokeOpenAiToken,
@@ -759,17 +763,51 @@ export async function initDb() {
   await sql`CREATE INDEX IF NOT EXISTS idx_openai_oauth_states_expiry ON openai_oauth_states(expires_at)`;
   await sql`
     CREATE TABLE IF NOT EXISTS openai_oauth_connections (
-      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       client_id TEXT NOT NULL,
       ext_agent_host_id TEXT NOT NULL DEFAULT '',
       account_email TEXT NOT NULL DEFAULT '',
       account_sub TEXT NOT NULL DEFAULT '',
       granted_scopes TEXT NOT NULL DEFAULT '',
       token_ciphertext TEXT NOT NULL,
+      id_token_ciphertext TEXT NOT NULL DEFAULT '',
       expires_at BIGINT NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (user_id, client_id)
     );
   `;
+  await sql`ALTER TABLE openai_oauth_connections ADD COLUMN IF NOT EXISTS id_token_ciphertext TEXT NOT NULL DEFAULT ''`;
+  await sql`
+    DO $$
+    DECLARE
+      pk_name TEXT;
+      pk_cols TEXT[];
+    BEGIN
+      SELECT c.conname,
+             ARRAY(
+               SELECT a.attname::text
+               FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
+               JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+               ORDER BY k.ord
+             )
+      INTO pk_name, pk_cols
+      FROM pg_constraint c
+      JOIN pg_class t ON t.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+      WHERE t.relname = 'openai_oauth_connections'
+        AND n.nspname = current_schema()
+        AND c.contype = 'p'
+      LIMIT 1;
+
+      IF pk_name IS NOT NULL AND pk_cols IS DISTINCT FROM ARRAY['user_id', 'client_id']::text[] THEN
+        EXECUTE format('ALTER TABLE openai_oauth_connections DROP CONSTRAINT %I', pk_name);
+        EXECUTE 'ALTER TABLE openai_oauth_connections ADD PRIMARY KEY (user_id, client_id)';
+      ELSIF pk_name IS NULL THEN
+        EXECUTE 'ALTER TABLE openai_oauth_connections ADD PRIMARY KEY (user_id, client_id)';
+      END IF;
+    END $$;
+  `;
+  await sql`CREATE INDEX IF NOT EXISTS idx_openai_oauth_connections_user_updated ON openai_oauth_connections(user_id, updated_at DESC)`;
 
   await sql`
     CREATE TABLE IF NOT EXISTS sessions (
@@ -4960,7 +4998,7 @@ export const postgresApi = {
     return this.get_settings(token);
   },
 
-  async get_user_openai_oauth_state(userId: number) {
+  async get_user_openai_oauth_state(userId: number, configuredClientId?: string | null) {
     const empty = {
       connected: false,
       access_token: "",
@@ -4972,12 +5010,21 @@ export const postgresApi = {
       ext_agent_host_id: "",
       error: "",
     };
-    const rows = await sql`
-      SELECT user_id, client_id, ext_agent_host_id, account_email, account_sub, granted_scopes, token_ciphertext, expires_at
-      FROM openai_oauth_connections
-      WHERE user_id = ${userId}
-      LIMIT 1
-    `;
+    const targetClientId = (configuredClientId ?? "").trim();
+    const rows = targetClientId
+      ? await sql`
+          SELECT user_id, client_id, ext_agent_host_id, account_email, account_sub, granted_scopes, token_ciphertext, expires_at
+          FROM openai_oauth_connections
+          WHERE user_id = ${userId} AND client_id = ${targetClientId}
+          LIMIT 1
+        `
+      : await sql`
+          SELECT user_id, client_id, ext_agent_host_id, account_email, account_sub, granted_scopes, token_ciphertext, expires_at
+          FROM openai_oauth_connections
+          WHERE user_id = ${userId}
+          ORDER BY updated_at DESC
+          LIMIT 1
+        `;
     const row = rows[0];
     if (!row) return empty;
     const masterKey = (
@@ -4987,6 +5034,8 @@ export const postgresApi = {
       process.env.MASTER_ENCRYPTION_KEY ||
       ""
     ).trim();
+    const rowClientId = String(row.client_id ?? "");
+    const originalCipher = String(row.token_ciphertext ?? "");
     const baseMeta = {
       connected: true,
       access_token: "",
@@ -4994,7 +5043,7 @@ export const postgresApi = {
       account_email: String(row.account_email ?? ""),
       has_direct_plan_scope: hasDirectPlanScope(String(row.granted_scopes ?? "")),
       expires_at: Number(row.expires_at ?? 0) || null,
-      client_id: String(row.client_id ?? ""),
+      client_id: rowClientId,
       ext_agent_host_id: String(row.ext_agent_host_id ?? ""),
       error: "",
     };
@@ -5004,50 +5053,121 @@ export const postgresApi = {
         error: "Falta el secreto HEXA_MASTER_ENCRYPTION_KEY (o OPENAI_OAUTH_ENCRYPTION_KEY) en el servidor.",
       };
     }
+
+    let parsed: OpenAiOAuthCredential;
     try {
-      const rawJson = await decryptOAuthPayload(String(row.token_ciphertext ?? ""), masterKey);
-      const parsed = JSON.parse(rawJson) as OpenAiOAuthCredential;
-      const refreshed = await refreshOpenAiToken({
-        credential: parsed,
-        clientSecret: process.env.OPENAI_OAUTH_CLIENT_SECRET,
-      });
-      if (refreshed.access_token !== parsed.access_token || refreshed.expires_at !== parsed.expires_at) {
-        const nextCipher = await encryptOAuthPayload(JSON.stringify(refreshed), masterKey);
-        await sql`
-          UPDATE openai_oauth_connections
-          SET token_ciphertext = ${nextCipher},
-              granted_scopes = ${refreshed.scope},
-              expires_at = ${refreshed.expires_at},
-              updated_at = NOW()
-          WHERE user_id = ${userId}
-        `;
-      }
-      return {
-        connected: true,
-        access_token: refreshed.access_token,
-        refresh_token: refreshed.refresh_token,
-        account_email: refreshed.account_email || baseMeta.account_email,
-        has_direct_plan_scope: hasDirectPlanScope(refreshed.scope || String(row.granted_scopes ?? "")),
-        expires_at: refreshed.expires_at,
-        client_id: refreshed.client_id || baseMeta.client_id,
-        ext_agent_host_id: baseMeta.ext_agent_host_id,
-        error: "",
-      };
+      const rawJson = await decryptOAuthPayload(originalCipher, masterKey);
+      parsed = JSON.parse(rawJson) as OpenAiOAuthCredential;
     } catch (cause) {
       return {
         ...baseMeta,
         error: cause instanceof Error ? cause.message : "La sesión OAuth de ChatGPT no es válida.",
       };
     }
+
+    const toState = (cred: OpenAiOAuthCredential, fallbackEmail: string, fallbackScopes: string, fallbackCid: string, hostId: string) => ({
+      connected: true,
+      access_token: cred.access_token,
+      refresh_token: cred.refresh_token,
+      account_email: cred.account_email || fallbackEmail,
+      has_direct_plan_scope: hasDirectPlanScope(cred.scope || fallbackScopes),
+      expires_at: cred.expires_at,
+      client_id: cred.client_id || fallbackCid,
+      ext_agent_host_id: hostId,
+      error: "",
+    });
+
+    if (parsed.access_token && parsed.expires_at > Date.now() + 60_000) {
+      return toState(parsed, baseMeta.account_email, String(row.granted_scopes ?? ""), rowClientId, baseMeta.ext_agent_host_id);
+    }
+
+    const mutexKey = `${userId}:${rowClientId}`;
+    const inFlightMap = ((globalThis as Record<string, unknown>).__hexaPgOAuthRefresh ??= new Map<string, Promise<typeof empty>>()) as Map<string, Promise<typeof empty>>;
+    const existingRefresh = inFlightMap.get(mutexKey);
+    if (existingRefresh) {
+      return existingRefresh;
+    }
+
+    const recoverFromCasPeer = async () => {
+      const latestRows = await sql`
+        SELECT user_id, client_id, ext_agent_host_id, account_email, account_sub, granted_scopes, token_ciphertext, expires_at
+        FROM openai_oauth_connections
+        WHERE user_id = ${userId} AND client_id = ${rowClientId}
+        LIMIT 1
+      `.catch(() => null);
+      const latest = latestRows?.[0];
+      const latestCipher = String(latest?.token_ciphertext ?? "");
+      if (!latest || !latestCipher || latestCipher === originalCipher) return null;
+      try {
+        const latestRaw = await decryptOAuthPayload(latestCipher, masterKey);
+        const latestCred = JSON.parse(latestRaw) as OpenAiOAuthCredential;
+        if (latestCred.access_token && latestCred.expires_at > Date.now()) {
+          return toState(
+            latestCred,
+            String(latest.account_email ?? baseMeta.account_email),
+            String(latest.granted_scopes ?? ""),
+            String(latest.client_id ?? rowClientId),
+            String(latest.ext_agent_host_id ?? baseMeta.ext_agent_host_id),
+          );
+        }
+      } catch {
+        // Ignore corrupt peer read.
+      }
+      return null;
+    };
+
+    const refreshPromise = (async () => {
+      try {
+        let refreshed: OpenAiOAuthCredential;
+        try {
+          refreshed = await refreshOpenAiToken({
+            credential: parsed,
+            clientSecret: process.env.OPENAI_OAUTH_CLIENT_SECRET,
+          });
+        } catch (refreshCause) {
+          const peerRecovered = await recoverFromCasPeer();
+          if (peerRecovered) return peerRecovered;
+          throw refreshCause;
+        }
+        if (refreshed.access_token !== parsed.access_token || refreshed.expires_at !== parsed.expires_at) {
+          const { id_token: _ignoredIdToken, ...tokenSecretPayload } = refreshed;
+          const nextCipher = await encryptOAuthPayload(JSON.stringify(tokenSecretPayload), masterKey);
+          const updatedRows = await sql`
+            UPDATE openai_oauth_connections
+            SET token_ciphertext = ${nextCipher},
+                granted_scopes = ${refreshed.scope},
+                expires_at = ${refreshed.expires_at},
+                updated_at = NOW()
+            WHERE user_id = ${userId}
+              AND client_id = ${rowClientId}
+              AND token_ciphertext = ${originalCipher}
+            RETURNING user_id
+          `;
+          if (updatedRows.length === 0) {
+            const peerRecovered = await recoverFromCasPeer();
+            if (peerRecovered) return peerRecovered;
+          }
+        }
+        return toState(refreshed, baseMeta.account_email, String(row.granted_scopes ?? ""), rowClientId, baseMeta.ext_agent_host_id);
+      } catch (cause) {
+        return {
+          ...baseMeta,
+          error: cause instanceof Error ? cause.message : "La sesión OAuth de ChatGPT no es válida.",
+        };
+      }
+    })().finally(() => {
+      inFlightMap.delete(mutexKey);
+    });
+
+    inFlightMap.set(mutexKey, refreshPromise);
+    return refreshPromise;
   },
 
-  async openai_oauth_status(requestUrl: URL, token: string | null): Promise<OpenAiOAuthStatus> {
+  async openai_oauth_status(requestUrl: URL, token: string | null, publicEnabledFlag?: string | null): Promise<OpenAiOAuthStatus> {
     const user = await requireSession(token);
-    const [settings, oauth] = await Promise.all([
-      this.get_settings(token),
-      this.get_user_openai_oauth_state(user.id),
-    ]);
+    const settings = await this.get_settings(token);
     const configuredClientId = (settings.openai_oauth_client_id || process.env.OPENAI_OAUTH_CLIENT_ID || "").trim();
+    const oauth = await this.get_user_openai_oauth_state(user.id, configuredClientId);
     const persistedIssued =
       oauth.client_id && oauth.client_id !== OPENAI_OAUTH_DYNAMIC_CLIENT_ID ? oauth.client_id : null;
     const resolution = resolveOpenAiOAuthClient(requestUrl, configuredClientId, persistedIssued);
@@ -5058,6 +5178,10 @@ export const postgresApi = {
       process.env.MASTER_ENCRYPTION_KEY ||
       ""
     ).trim();
+    const publicEnabled = isOpenAiOAuthAllowedForOrigin(
+      requestUrl,
+      publicEnabledFlag ?? process.env.OPENAI_OAUTH_PUBLIC_ENABLED,
+    );
     return {
       connected: oauth.connected && !oauth.error && Boolean(oauth.access_token),
       account_email: oauth.account_email,
@@ -5067,11 +5191,21 @@ export const postgresApi = {
       client_id_configured: Boolean(configuredClientId),
       mode: resolution.mode,
       encryption_key_configured: Boolean(masterKey),
+      public_enabled: publicEnabled,
+      public_pause_reason: publicEnabled ? "" : OPENAI_OAUTH_PUBLIC_PAUSED_MSG,
     };
   },
 
-  async openai_oauth_connect(requestUrl: URL, token: string | null) {
+  async openai_oauth_connect(requestUrl: URL, token: string | null, publicEnabledFlag?: string | null) {
     const user = await requireSession(token);
+    if (
+      !isOpenAiOAuthAllowedForOrigin(
+        requestUrl,
+        publicEnabledFlag ?? process.env.OPENAI_OAUTH_PUBLIC_ENABLED,
+      )
+    ) {
+      throw new OpenAiOAuthValidationError(OPENAI_OAUTH_PUBLIC_PAUSED_MSG, 503);
+    }
     const masterKey = (
       process.env.OPENAI_OAUTH_ENCRYPTION_KEY ||
       process.env.HEXA_MASTER_ENCRYPTION_KEY ||
@@ -5085,11 +5219,9 @@ export const postgresApi = {
       );
     }
     const companyId = await resolveActiveCompanyId(token, user.id);
-    const [settings, existing] = await Promise.all([
-      this.get_settings(token),
-      this.get_user_openai_oauth_state(user.id),
-    ]);
+    const settings = await this.get_settings(token);
     const configuredClientId = (settings.openai_oauth_client_id || process.env.OPENAI_OAUTH_CLIENT_ID || "").trim();
+    const existing = await this.get_user_openai_oauth_state(user.id, configuredClientId);
     const persistedIssued =
       existing.client_id && existing.client_id !== OPENAI_OAUTH_DYNAMIC_CLIENT_ID
         ? existing.client_id
@@ -5115,7 +5247,15 @@ export const postgresApi = {
     };
   },
 
-  async openai_oauth_callback(url: URL): Promise<{ ok: boolean; message: string; status: number }> {
+  async openai_oauth_callback(url: URL, publicEnabledFlag?: string | null): Promise<{ ok: boolean; message: string; status: number }> {
+    if (
+      !isOpenAiOAuthAllowedForOrigin(
+        url,
+        publicEnabledFlag ?? process.env.OPENAI_OAUTH_PUBLIC_ENABLED,
+      )
+    ) {
+      return { ok: false, message: OPENAI_OAUTH_PUBLIC_PAUSED_MSG, status: 503 };
+    }
     const state = url.searchParams.get("state") ?? "";
     if (!state) return { ok: false, message: "Estado OAuth inválido", status: 400 };
     const rows = await sql`
@@ -5147,58 +5287,70 @@ export const postgresApi = {
     try {
       const stateClientId = String(stateRow.client_id);
       const callbackClientId = url.searchParams.get("client_id")?.trim() || "";
-      if (
-        stateClientId !== OPENAI_OAUTH_DYNAMIC_CLIENT_ID &&
-        callbackClientId &&
-        callbackClientId !== stateClientId
-      ) {
-        return {
-          ok: false,
-          message: "El client_id del callback OAuth no coincide con la sesión iniciada.",
-          status: 400,
-        };
-      }
-      const issuedClientId =
-        stateClientId === OPENAI_OAUTH_DYNAMIC_CLIENT_ID
-          ? callbackClientId || stateClientId
-          : stateClientId;
       const credential = await exchangeOpenAiCode({
         code,
         redirectUri: String(stateRow.redirect_uri),
         codeVerifier: String(stateRow.code_verifier),
-        clientId: issuedClientId,
+        clientId: stateClientId,
+        callbackClientId,
         clientSecret: process.env.OPENAI_OAUTH_CLIENT_SECRET,
         expectedNonce: String(stateRow.nonce ?? ""),
       });
-      const cipher = await encryptOAuthPayload(JSON.stringify(credential), masterKey);
+
+      const existingRows = await sql`
+        SELECT account_sub
+        FROM openai_oauth_connections
+        WHERE user_id = ${Number(stateRow.user_id)} AND client_id = ${credential.client_id}
+        LIMIT 1
+      `;
+      const existingSub = String(existingRows[0]?.account_sub ?? "").trim();
+      const incomingSub = String(credential.account_sub ?? "").trim();
+      if (existingSub && incomingSub && existingSub !== incomingSub) {
+        return {
+          ok: false,
+          message:
+            "La cuenta de ChatGPT autenticada no coincide con la vinculada previamente a este usuario. Desconecta la sesión actual antes de vincular otra cuenta.",
+          status: 400,
+        };
+      }
+
+      const { id_token: rawIdToken, ...tokenSecretPayload } = credential;
+      const [cipher, idTokenCipher] = await Promise.all([
+        encryptOAuthPayload(JSON.stringify(tokenSecretPayload), masterKey),
+        encryptOAuthPayload(rawIdToken || "", masterKey),
+      ]);
+
       await sql`
         INSERT INTO openai_oauth_connections
-          (user_id, client_id, ext_agent_host_id, account_email, account_sub, granted_scopes, token_ciphertext, expires_at, updated_at)
+          (user_id, client_id, ext_agent_host_id, account_email, account_sub, granted_scopes, token_ciphertext, id_token_ciphertext, expires_at, updated_at)
         VALUES
-          (${Number(stateRow.user_id)}, ${credential.client_id}, ${String(stateRow.ext_agent_host_id ?? "")}, ${credential.account_email ?? ""}, ${credential.account_sub ?? ""}, ${credential.scope}, ${cipher}, ${credential.expires_at}, NOW())
-        ON CONFLICT (user_id) DO UPDATE SET
-          client_id = EXCLUDED.client_id,
+          (${Number(stateRow.user_id)}, ${credential.client_id}, ${String(stateRow.ext_agent_host_id ?? "")}, ${credential.account_email ?? ""}, ${credential.account_sub ?? ""}, ${credential.scope}, ${cipher}, ${idTokenCipher}, ${credential.expires_at}, NOW())
+        ON CONFLICT (user_id, client_id) DO UPDATE SET
           ext_agent_host_id = EXCLUDED.ext_agent_host_id,
           account_email = EXCLUDED.account_email,
           account_sub = EXCLUDED.account_sub,
           granted_scopes = EXCLUDED.granted_scopes,
           token_ciphertext = EXCLUDED.token_ciphertext,
+          id_token_ciphertext = EXCLUDED.id_token_ciphertext,
           expires_at = EXCLUDED.expires_at,
           updated_at = NOW()
       `;
       return { ok: true, message: "ChatGPT conectado", status: 200 };
     } catch (cause) {
+      const status = cause instanceof OpenAiOAuthValidationError ? cause.status : 500;
       return {
         ok: false,
         message: cause instanceof Error ? cause.message : "No se pudo completar OAuth con ChatGPT",
-        status: 500,
+        status,
       };
     }
   },
 
   async openai_oauth_disconnect(token: string | null) {
     const user = await requireSession(token);
-    const oauth = await this.get_user_openai_oauth_state(user.id);
+    const settings = await this.get_settings(token).catch(() => null);
+    const configuredClientId = (settings?.openai_oauth_client_id || process.env.OPENAI_OAUTH_CLIENT_ID || "").trim();
+    const oauth = await this.get_user_openai_oauth_state(user.id, configuredClientId);
     const revokeTarget = oauth.refresh_token || oauth.access_token;
     if (revokeTarget && oauth.client_id) {
       await revokeOpenAiToken({
@@ -5208,25 +5360,34 @@ export const postgresApi = {
         tokenTypeHint: oauth.refresh_token ? "refresh_token" : "access_token",
       });
     }
-    await sql`DELETE FROM openai_oauth_connections WHERE user_id = ${user.id}`;
+    const activeClientId = oauth.client_id || configuredClientId;
+    if (activeClientId) {
+      await sql`DELETE FROM openai_oauth_connections WHERE user_id = ${user.id} AND client_id = ${activeClientId}`;
+    }
     return { connected: false };
   },
 
   async ai_chat(messages: AiMessage[], token: string | null): Promise<AiChatResult> {
     const me = await requireSession(token);
-    const [settings, stats, products, sales, oauth] = await Promise.all([
-      this.get_settings(token),
+    const settings = await this.get_settings(token);
+    const configuredClientId = (settings.openai_oauth_client_id || process.env.OPENAI_OAUTH_CLIENT_ID || "").trim();
+    const [stats, products, sales, oauth] = await Promise.all([
       this.dashboard_stats(token),
       this.list_products(true, token),
       this.list_sales(token),
-      this.get_user_openai_oauth_state(me.id),
+      this.get_user_openai_oauth_state(me.id, configuredClientId),
     ]);
+    const configuredPublicUrl = String(process.env.HEXA_PUBLIC_APP_URL || "").trim();
+    const publicPaused =
+      Boolean(configuredPublicUrl) &&
+      !isOpenAiOAuthAllowedForOrigin(configuredPublicUrl, process.env.OPENAI_OAUTH_PUBLIC_ENABLED);
     const aiConfig: AiProviderConfig = {
       aiProvider: settings.ai_provider ?? "auto",
       openaiOAuthAccessToken: oauth.access_token || null,
       openaiOAuthEmail: oauth.account_email || null,
       openaiOAuthConnected: oauth.connected && !oauth.error && Boolean(oauth.access_token),
       openaiOAuthHasDirectPlanScope: oauth.has_direct_plan_scope,
+      openaiOAuthPublicPaused: publicPaused,
       openaiOAuthError: oauth.error || null,
       openaiApiKey: process.env.OPENAI_API_KEY,
       openaiBaseUrl: settings.openai_base_url || process.env.OPENAI_BASE_URL || DEFAULT_OPENAI_BASE_URL,
@@ -5245,16 +5406,20 @@ export const postgresApi = {
 
   async ollama_health(token: string | null): Promise<AiHealth> {
     const me = await requireSession(token);
-    const [settings, oauth] = await Promise.all([
-      this.get_settings(token),
-      this.get_user_openai_oauth_state(me.id),
-    ]);
+    const settings = await this.get_settings(token);
+    const configuredClientId = (settings.openai_oauth_client_id || process.env.OPENAI_OAUTH_CLIENT_ID || "").trim();
+    const oauth = await this.get_user_openai_oauth_state(me.id, configuredClientId);
+    const configuredPublicUrl = String(process.env.HEXA_PUBLIC_APP_URL || "").trim();
+    const publicPaused =
+      Boolean(configuredPublicUrl) &&
+      !isOpenAiOAuthAllowedForOrigin(configuredPublicUrl, process.env.OPENAI_OAUTH_PUBLIC_ENABLED);
     return checkAiHealth({
       aiProvider: settings.ai_provider ?? "auto",
       openaiOAuthAccessToken: oauth.access_token || null,
       openaiOAuthEmail: oauth.account_email || null,
       openaiOAuthConnected: oauth.connected && !oauth.error && Boolean(oauth.access_token),
       openaiOAuthHasDirectPlanScope: oauth.has_direct_plan_scope,
+      openaiOAuthPublicPaused: publicPaused,
       openaiOAuthError: oauth.error || null,
       openaiApiKey: process.env.OPENAI_API_KEY,
       openaiBaseUrl: settings.openai_base_url || process.env.OPENAI_BASE_URL || DEFAULT_OPENAI_BASE_URL,

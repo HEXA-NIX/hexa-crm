@@ -8,6 +8,7 @@ import type {
   Sale,
 } from "../types";
 import { extractOllamaReply, ollamaChatBody } from "./ollama-reply";
+import { OPENAI_OAUTH_PUBLIC_PAUSED_MSG } from "./openai-oauth";
 import { storeTools } from "./store-tools";
 
 export const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
@@ -26,6 +27,7 @@ export type AiProviderConfig = {
   openaiOAuthEmail?: string | null;
   openaiOAuthConnected?: boolean;
   openaiOAuthHasDirectPlanScope?: boolean;
+  openaiOAuthPublicPaused?: boolean;
   openaiOAuthError?: string | null;
   openaiApiKey?: string | null;
   openaiBaseUrl?: string | null;
@@ -147,14 +149,18 @@ export function resolveAiTarget(config: AiProviderConfig): ResolvedAiTarget {
   const oauthError = (config.openaiOAuthError ?? "").trim();
   const openaiOAuthConnected = Boolean(oauthToken || config.openaiOAuthConnected);
   const oauthDirectScopeAllowed = config.openaiOAuthHasDirectPlanScope !== false;
-  const usableOAuthToken = oauthDirectScopeAllowed ? oauthToken : "";
+  const oauthPublicPaused = config.openaiOAuthPublicPaused === true;
+  const choice = normalizeAiProvider(config.aiProvider);
+  const usableOAuthToken = oauthDirectScopeAllowed && !oauthPublicPaused ? oauthToken : "";
   const effectiveOAuthError =
     oauthError ||
+    (oauthPublicPaused && (choice === "openai_oauth" || openaiOAuthConnected)
+      ? OPENAI_OAUTH_PUBLIC_PAUSED_MSG
+      : "") ||
     (!oauthDirectScopeAllowed && openaiOAuthConnected ? OPENAI_OAUTH_MISSING_DIRECT_SCOPE_MSG : "");
 
   const apiKey = (config.openaiApiKey ?? "").trim();
   const openaiKeyConfigured = Boolean(apiKey);
-  const choice = normalizeAiProvider(config.aiProvider);
   const ollamaTrimmed = (config.ollamaUrl ?? "").trim();
 
   if (choice === "openai_oauth") {

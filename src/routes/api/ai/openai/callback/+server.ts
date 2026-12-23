@@ -1,4 +1,5 @@
 import type { RequestHandler } from "@sveltejs/kit";
+import * as env from "$app/env/private";
 import { postgresApi } from "$lib/api/postgres-db";
 
 function escapeHtml(value: string): string {
@@ -21,6 +22,6 @@ function popupResponse(ok: boolean, message: string, status = 200) {
 }
 
 export const GET: RequestHandler = async ({ url }) => {
-  const result = await postgresApi.openai_oauth_callback(url);
+  const result = await postgresApi.openai_oauth_callback(url, env.OPENAI_OAUTH_PUBLIC_ENABLED);
   return popupResponse(result.ok, result.message, result.status);
 };
