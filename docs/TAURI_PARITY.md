@@ -30,4 +30,4 @@ con el total original de la línea.
   ```bash
   (cd src-tauri && cargo check --locked && cargo test --locked)
   ```
-- **Política `cargo audit`:** el job `rust-tauri` en `.github/workflows/ci.yml` ejecuta `cargo check --locked`, `cargo test --locked` y `cargo audit --deny warnings` cuando cambia `src-tauri/**` o en `push`/`workflow_dispatch`. Falla ante cualquier vulnerabilidad; solo se aceptan `--ignore <RUSTSEC-ID>` acotados y fechados para avisos `unmaintained` transitivos de Tauri sin alternativa upstream.
+- **Política `cargo audit`:** el job `rust-tauri` en `.github/workflows/ci.yml` ejecuta `cargo check --locked`, `cargo test --locked` y `cargo audit --deny warnings` cuando cambia `src-tauri/**` o en `push`/`workflow_dispatch`. Falla ante cualquier vulnerabilidad, `unsound` o crate `yanked`; solo se aceptan `--ignore <RUSTSEC-ID>` acotados y fechados para avisos `unmaintained` transitivos de Tauri sin alternativa upstream (`RUSTSEC-2026-0370`/`0371`/`0372` en `zvariant`/`zbus_names`/`zvariant_derive` vía `tauri-plugin-opener 2.7.3` → `zbus 5.18.0`, revisados `2026-12-23`).

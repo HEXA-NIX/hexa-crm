@@ -38,7 +38,7 @@ Prefijos de pre-release: `v0.2.0-beta.1`, `v0.2.0-rc.1`.
      ```bash
      (cd src-tauri && cargo check --locked && cargo test --locked)
      ```
-   - **Política `cargo audit` (job CI `rust-tauri`):** debe fallar ante **cualquier** advisory de **vulnerabilidad** (`cargo audit --deny warnings`). Solo se permiten exclusiones `--ignore <RUSTSEC-ID>` acotadas y con fecha de revisión documentada para avisos `unmaintained` estrictamente transitivos del árbol de Tauri cuando no exista reemplazo upstream; nunca se silencian vulnerabilidades.
+   - **Política `cargo audit` (job CI `rust-tauri`):** debe fallar ante **cualquier** advisory de **vulnerabilidad**, `unsound` o `yanked` (`cargo audit --deny warnings`). Solo se permiten exclusiones `--ignore <RUSTSEC-ID>` acotadas y con fecha de revisión documentada para avisos `unmaintained` estrictamente transitivos del árbol de Tauri cuando no exista reemplazo upstream (`RUSTSEC-2026-0370` `zvariant`, `RUSTSEC-2026-0371` `zbus_names`, `RUSTSEC-2026-0372` `zvariant_derive` vía `tauri-plugin-opener 2.7.3` → `zbus 5.18.0`, revisados el `2026-12-23`); nunca se silencian vulnerabilidades.
 5. **Build:** `npm run build` (adapter-node → `build/`).
 6. **Git**
    - Commits en `feat/*` o directamente integrados en `dev` según flujo del equipo.

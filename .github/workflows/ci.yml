@@ -105,4 +105,11 @@ jobs:
       - name: Run cargo audit
         if: steps.changes.outputs.run_rust == 'true'
         working-directory: src-tauri
-        run: cargo audit --deny warnings
+        # Reviewed 2026-12-23: ignore ONLY verified unmaintained transitive advisories
+        # from tauri-plugin-opener 2.7.3 -> zbus 5.18.0 (no upstream fix available).
+        # Vulnerability, unsound, and yanked advisories always fail CI.
+        run: >-
+          cargo audit --deny warnings
+          --ignore RUSTSEC-2026-0370
+          --ignore RUSTSEC-2026-0371
+          --ignore RUSTSEC-2026-0372

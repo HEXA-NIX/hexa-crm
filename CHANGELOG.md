@@ -17,6 +17,7 @@ y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 ### Changed
 
 - **Migración `chrono` → `jiff` en `src-tauri` (#85):** sustituye `chrono` por `jiff 0.2` (`jiff 0.2.46`) en `db.rs`, `commands/reports.rs` y `commands/ai.rs` preservando timestamps RFC3339 UTC (compatibles con `+00:00` legado y `Z`) y aritmética segura de día calendario en cambios DST.
+- **Saneamiento `cargo audit` en `src-tauri/Cargo.lock` (#65, #83):** actualiza dependencias transitivas a versiones parcheadas/no-yanked (`webpki-roots 1.0.12` para `RUSTSEC-2026-0381`, `tokio 1.55.0` para `RUSTSEC-2026-0386`, `event-listener 5.4.2` para `RUSTSEC-2026-0221`, `async-executor 1.14.1`, `chacha20 0.10.2`, `pin-project-lite 0.2.19`, `serde* 1.0.230`) y acota `--ignore` únicamente a `RUSTSEC-2026-0370`/`0371`/`0372` (`unmaintained` transitivos sin parche en `zbus 5.18.0` / `tauri-plugin-opener 2.7.3`).
 
 ---
 
