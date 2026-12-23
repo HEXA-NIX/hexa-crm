@@ -15,6 +15,7 @@
   import Badge from "$lib/components/Badge.svelte";
   import Modal from "$lib/components/Modal.svelte";
   import Select from "$lib/components/Select.svelte";
+  import CreateCompanyModal from "$lib/components/CreateCompanyModal.svelte";
   import PluginManager from "$lib/components/PluginManager.svelte";
   import FiscalSettings from "$lib/components/FiscalSettings.svelte";
   import { showToast } from "$lib/stores/ui";
@@ -83,9 +84,6 @@
   let companyError = $state("");
   let companyForm = $state<{ legal_name: string; trade_name: string; nif: string; kind: Company["kind"]; entity_type: CompanyEntityType; address: string; postal_code: string; city: string; province: string; country: string; email: string; phone: string }>({ legal_name: "", trade_name: "", nif: "", kind: "generic", entity_type: "otra", address: "", postal_code: "", city: "", province: "", country: "España", email: "", phone: "" });
   let createCompanyModal = $state(false);
-  let createCompanyBusy = $state(false);
-  let createCompanyError = $state("");
-  let createCompanyForm = $state({ legal_name: "", trade_name: "", nif: "", kind: "software_studio" as Company["kind"], entity_type: "otra" as CompanyEntityType });
 
   $effect(() => {
     const company = $activeCompany;
@@ -516,30 +514,7 @@
   }
 
   function openCreateCompany() {
-    createCompanyForm = { legal_name: "", trade_name: "", nif: "", kind: $activeCompany?.kind === "retail_secondhand" ? "retail_secondhand" : "software_studio", entity_type: "otra" };
-    createCompanyError = "";
     createCompanyModal = true;
-  }
-
-  async function createCompany() {
-    if (!createCompanyForm.legal_name.trim() || !createCompanyForm.trade_name.trim()) {
-      createCompanyError = "Indica el nombre legal y el nombre comercial";
-      return;
-    }
-    createCompanyBusy = true;
-    createCompanyError = "";
-    try {
-      const created = await api.createCompany({ ...createCompanyForm, legal_name: createCompanyForm.legal_name.trim(), trade_name: createCompanyForm.trade_name.trim() });
-      await api.setActiveCompany(created.id);
-      setCompaniesLocal([...$session.companies, created]);
-      setActiveCompanyLocal(created);
-      createCompanyModal = false;
-      showToast(`Empresa ${created.trade_name} creada y activada`);
-    } catch (error) {
-      createCompanyError = error instanceof Error ? error.message : "No se pudo crear la empresa";
-    } finally {
-      createCompanyBusy = false;
-    }
   }
 
   function dropUserAvatar(event: DragEvent) {
@@ -1716,21 +1691,7 @@ npm run orca:worker</pre>
   </form>
 </Modal>
 
-<Modal open={createCompanyModal} title="Nueva empresa" onclose={() => (createCompanyModal = false)}>
-  <form class="grid gap-3" onsubmit={(event) => { event.preventDefault(); void createCompany(); }}>
-    <p class="text-sm text-[var(--color-muted)]">Crea una entidad legal independiente para gestionar sus proyectos, facturas e impuestos desde su propio espacio.</p>
-    <Input label="Nombre legal / razón social" bind:value={createCompanyForm.legal_name} required />
-    <Input label="Nombre comercial" bind:value={createCompanyForm.trade_name} required />
-    <Input label="NIF / CIF" bind:value={createCompanyForm.nif} placeholder="B12345678 o 12345678A" />
-    <Select label="Tipo de empresa" bind:value={createCompanyForm.kind} options={[{ value: "software_studio", label: "Dev · estudio de desarrollo" }, { value: "retail_secondhand", label: "Tienda · comercio" }, { value: "generic", label: "Otra actividad" }]} />
-    <Select label="Tipo de entidad" bind:value={createCompanyForm.entity_type} options={[{ value: "autonomo", label: "Autónomo / persona física" }, { value: "sl", label: "Sociedad limitada (SL)" }, { value: "sa", label: "Sociedad anónima (SA)" }, { value: "cooperativa", label: "Cooperativa" }, { value: "otra", label: "Otra" }]} />
-    {#if createCompanyError}<p class="text-xs text-rose-200" role="alert">{createCompanyError}</p>{/if}
-    <div class="flex flex-wrap justify-end gap-2">
-      <Button type="button" variant="ghost" onclick={() => (createCompanyModal = false)}>Cancelar</Button>
-      <Button type="submit" disabled={createCompanyBusy}>{createCompanyBusy ? "Creando…" : "Crear y activar"}</Button>
-    </div>
-  </form>
-</Modal>
+<CreateCompanyModal bind:open={createCompanyModal} />
 
 <Modal open={tempModal} title="Contraseña temporal" onclose={() => (tempModal = false)}>
   <p class="mb-3 text-sm text-[var(--color-muted)]">
