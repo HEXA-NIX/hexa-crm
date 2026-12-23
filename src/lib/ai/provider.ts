@@ -25,6 +25,7 @@ export type AiProviderConfig = {
   openaiOAuthAccessToken?: string | null;
   openaiOAuthEmail?: string | null;
   openaiOAuthConnected?: boolean;
+  openaiOAuthHasDirectPlanScope?: boolean;
   openaiOAuthError?: string | null;
   openaiApiKey?: string | null;
   openaiBaseUrl?: string | null;
@@ -88,6 +89,8 @@ const CLOUD_METADATA_HOSTS = new Set([
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const UNCONFIGURED_MSG =
   "Asistente IA sin configurar. Conecta ChatGPT con OAuth, añade OPENAI_API_KEY en el servidor o configura Ollama en Ajustes.";
+export const OPENAI_OAUTH_MISSING_DIRECT_SCOPE_MSG =
+  "Tu cuenta de ChatGPT está conectada, pero OpenAI no concedió el permiso de uso directo del plan (chatgpt.tokens.use.direct). Usa OPENAI_API_KEY, Ollama o vuelve a conectar cuando la app OAuth esté aprobada.";
 
 export function normalizeAiProvider(value?: string | null): AiProvider {
   const normalized = (value ?? "").trim().toLowerCase();
@@ -143,6 +146,11 @@ export function resolveAiTarget(config: AiProviderConfig): ResolvedAiTarget {
   const oauthEmail = (config.openaiOAuthEmail ?? "").trim();
   const oauthError = (config.openaiOAuthError ?? "").trim();
   const openaiOAuthConnected = Boolean(oauthToken || config.openaiOAuthConnected);
+  const oauthDirectScopeAllowed = config.openaiOAuthHasDirectPlanScope !== false;
+  const usableOAuthToken = oauthDirectScopeAllowed ? oauthToken : "";
+  const effectiveOAuthError =
+    oauthError ||
+    (!oauthDirectScopeAllowed && openaiOAuthConnected ? OPENAI_OAUTH_MISSING_DIRECT_SCOPE_MSG : "");
 
   const apiKey = (config.openaiApiKey ?? "").trim();
   const openaiKeyConfigured = Boolean(apiKey);
@@ -154,12 +162,12 @@ export function resolveAiTarget(config: AiProviderConfig): ResolvedAiTarget {
       provider: "openai_oauth",
       baseUrl: sanitizeAiBaseUrl(config.openaiBaseUrl, DEFAULT_OPENAI_BASE_URL),
       model: (config.openaiModel ?? "").trim() || DEFAULT_OPENAI_MODEL,
-      accessToken: oauthToken,
-      configured: Boolean(oauthToken),
+      accessToken: usableOAuthToken,
+      configured: Boolean(usableOAuthToken),
       openaiKeyConfigured,
       openaiOAuthConnected,
       openaiOAuthEmail: oauthEmail,
-      openaiOAuthError: oauthError,
+      openaiOAuthError: effectiveOAuthError,
     };
   }
 
@@ -190,12 +198,12 @@ export function resolveAiTarget(config: AiProviderConfig): ResolvedAiTarget {
     };
   }
 
-  if (oauthToken) {
+  if (usableOAuthToken) {
     return {
       provider: "openai_oauth",
       baseUrl: sanitizeAiBaseUrl(config.openaiBaseUrl, DEFAULT_OPENAI_BASE_URL),
       model: (config.openaiModel ?? "").trim() || DEFAULT_OPENAI_MODEL,
-      accessToken: oauthToken,
+      accessToken: usableOAuthToken,
       configured: true,
       openaiKeyConfigured,
       openaiOAuthConnected: true,
@@ -231,7 +239,7 @@ export function resolveAiTarget(config: AiProviderConfig): ResolvedAiTarget {
     };
   }
 
-  if (oauthError) {
+  if (effectiveOAuthError) {
     return {
       provider: "openai_oauth",
       baseUrl: sanitizeAiBaseUrl(config.openaiBaseUrl, DEFAULT_OPENAI_BASE_URL),
@@ -241,7 +249,7 @@ export function resolveAiTarget(config: AiProviderConfig): ResolvedAiTarget {
       openaiKeyConfigured: false,
       openaiOAuthConnected,
       openaiOAuthEmail: oauthEmail,
-      openaiOAuthError: oauthError,
+      openaiOAuthError: effectiveOAuthError,
     };
   }
 

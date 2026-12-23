@@ -72,6 +72,7 @@ export const POST: RequestHandler = async ({ request }) => {
       openaiOAuthAccessToken: oauth.access_token || null,
       openaiOAuthEmail: oauth.account_email || null,
       openaiOAuthConnected: oauth.connected && !oauth.error && Boolean(oauth.access_token),
+      openaiOAuthHasDirectPlanScope: oauth.has_direct_plan_scope,
       openaiOAuthError: oauth.error || null,
       openaiApiKey: process.env.OPENAI_API_KEY,
       openaiBaseUrl: settings.openai_base_url || process.env.OPENAI_BASE_URL || DEFAULT_OPENAI_BASE_URL,
