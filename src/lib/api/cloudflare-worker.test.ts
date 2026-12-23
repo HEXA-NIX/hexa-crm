@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
+import { encryptOAuthPayload } from "../ai/oauth-crypto";
+import { clearOpenAiJwksCache } from "../ai/openai-oauth";
 import worker, { type D1Database, type D1PreparedStatement, type D1Result, type Env } from "../../../workers/cloudflare/src/index";
 
 type Row = Record<string, unknown>;
@@ -616,10 +618,29 @@ class FakeD1Database implements D1Database {
     if (sql.startsWith("INSERT INTO stock_balances")) {
       return { results: [], success: true, meta: { changes: 1 } };
     }
-    if (sql.startsWith("SELECT user_id, client_id, ext_agent_host_id, account_email, account_sub, granted_scopes, token_ciphertext, expires_at FROM openai_oauth_connections WHERE user_id = ?")) {
+    if (sql.startsWith("SELECT user_id, client_id, ext_agent_host_id, account_email, account_sub, granted_scopes, token_ciphertext, expires_at FROM openai_oauth_connections WHERE user_id = ? AND client_id = ?")) {
       const uid = Number(params[0]);
-      const row = this.openaiOAuthConnections.find((r) => Number(r.user_id) === uid);
+      const cid = String(params[1]);
+      const row = this.openaiOAuthConnections.find(
+        (r) => Number(r.user_id) === uid && String(r.client_id) === cid,
+      );
       return { results: row ? [row] : [], success: true, meta: {} };
+    }
+    if (sql.startsWith("SELECT user_id, client_id, ext_agent_host_id, account_email, account_sub, granted_scopes, token_ciphertext, expires_at FROM openai_oauth_connections WHERE user_id = ? ORDER BY updated_at DESC")) {
+      const uid = Number(params[0]);
+      const matches = this.openaiOAuthConnections
+        .filter((r) => Number(r.user_id) === uid)
+        .sort((a, b) => String(b.updated_at ?? "").localeCompare(String(a.updated_at ?? "")));
+      const row = matches[0];
+      return { results: row ? [row] : [], success: true, meta: {} };
+    }
+    if (sql.startsWith("SELECT account_sub FROM openai_oauth_connections WHERE user_id = ? AND client_id = ?")) {
+      const uid = Number(params[0]);
+      const cid = String(params[1]);
+      const row = this.openaiOAuthConnections.find(
+        (r) => Number(r.user_id) === uid && String(r.client_id) === cid,
+      );
+      return { results: row ? [{ account_sub: row.account_sub }] : [], success: true, meta: {} };
     }
     if (sql.startsWith("DELETE FROM openai_oauth_states WHERE datetime(expires_at) <= CURRENT_TIMESTAMP")) {
       const now = Date.now();
@@ -651,35 +672,51 @@ class FakeD1Database implements D1Database {
     }
     if (sql.startsWith("INSERT INTO openai_oauth_connections")) {
       const uid = Number(params[0]);
+      const cid = String(params[1]);
       const next = {
         user_id: uid,
-        client_id: String(params[1]),
+        client_id: cid,
         ext_agent_host_id: String(params[2] ?? ""),
         account_email: String(params[3] ?? ""),
         account_sub: String(params[4] ?? ""),
         granted_scopes: String(params[5] ?? ""),
         token_ciphertext: String(params[6]),
-        expires_at: Number(params[7]),
+        id_token_ciphertext: String(params[7] ?? ""),
+        expires_at: Number(params[8]),
+        updated_at: new Date().toISOString(),
       };
-      const idx = this.openaiOAuthConnections.findIndex((r) => Number(r.user_id) === uid);
+      const idx = this.openaiOAuthConnections.findIndex(
+        (r) => Number(r.user_id) === uid && String(r.client_id) === cid,
+      );
       if (idx >= 0) this.openaiOAuthConnections[idx] = next;
       else this.openaiOAuthConnections.push(next);
       return { results: [], success: true, meta: { changes: 1 } };
     }
     if (sql.startsWith("UPDATE openai_oauth_connections SET token_ciphertext = ?")) {
       const uid = Number(params[3]);
-      const existing = this.openaiOAuthConnections.find((r) => Number(r.user_id) === uid);
+      const cid = String(params[4]);
+      const expectedCipher = String(params[5]);
+      const existing = this.openaiOAuthConnections.find(
+        (r) =>
+          Number(r.user_id) === uid &&
+          String(r.client_id) === cid &&
+          String(r.token_ciphertext) === expectedCipher,
+      );
       if (existing) {
         existing.token_ciphertext = String(params[0]);
         existing.granted_scopes = String(params[1]);
         existing.expires_at = Number(params[2]);
+        existing.updated_at = new Date().toISOString();
       }
       return { results: [], success: true, meta: { changes: existing ? 1 : 0 } };
     }
-    if (sql.startsWith("DELETE FROM openai_oauth_connections WHERE user_id = ?")) {
+    if (sql.startsWith("DELETE FROM openai_oauth_connections WHERE user_id = ? AND client_id = ?")) {
       const uid = Number(params[0]);
+      const cid = String(params[1]);
       const before = this.openaiOAuthConnections.length;
-      this.openaiOAuthConnections = this.openaiOAuthConnections.filter((r) => Number(r.user_id) !== uid);
+      this.openaiOAuthConnections = this.openaiOAuthConnections.filter(
+        (r) => !(Number(r.user_id) === uid && String(r.client_id) === cid),
+      );
       return { results: [], success: true, meta: { changes: before - this.openaiOAuthConnections.length } };
     }
     throw new Error(`Unexpected SQL in FakeD1Database: ${sql}`);
@@ -1137,10 +1174,60 @@ describe("Cloudflare Worker D1 inventory & operator contract (Issue #89)", () =>
     );
     expect(noKeyConnect.status).toBe(503);
 
+    clearOpenAiJwksCache();
+    const envPausedPublic: Env = {
+      ...envWithoutKey,
+      HEXA_MASTER_ENCRYPTION_KEY: "test-encryption-secret-for-d1",
+      OPENAI_OAUTH_CLIENT_ID: "oaiapp_test_crm",
+    };
+
+    // Public HTTPS domain is paused by default until OPENAI_OAUTH_PUBLIC_ENABLED=1
+    const pausedStatus = await worker.fetch(
+      new Request("https://crm.nix-0.com/api/ai/openai/status", {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      envPausedPublic,
+    );
+    expect(pausedStatus.status).toBe(200);
+    expect(await pausedStatus.json()).toMatchObject({
+      connected: false,
+      public_enabled: false,
+      mode: "registered",
+    });
+
+    const pausedConnect = await worker.fetch(
+      new Request("https://crm.nix-0.com/api/ai/openai/connect", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      envPausedPublic,
+    );
+    expect(pausedConnect.status).toBe(503);
+    expect(((await pausedConnect.json()) as { error: string }).error).toMatch(/pausado/i);
+
+    const pausedCallback = await worker.fetch(
+      new Request("https://crm.nix-0.com/api/ai/openai/callback?state=s1&code=c1"),
+      envPausedPublic,
+    );
+    expect(pausedCallback.status).toBe(503);
+
+    // Loopback remains active even when OPENAI_OAUTH_PUBLIC_ENABLED is unset
+    const loopbackStatus = await worker.fetch(
+      new Request("http://127.0.0.1:1420/api/ai/openai/status", {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      envPausedPublic,
+    );
+    expect(loopbackStatus.status).toBe(200);
+    expect(await loopbackStatus.json()).toMatchObject({
+      public_enabled: true,
+    });
+
     const envOAuth: Env = {
       ...envWithoutKey,
       HEXA_MASTER_ENCRYPTION_KEY: "test-encryption-secret-for-d1",
       OPENAI_OAUTH_CLIENT_ID: "oaiapp_test_crm",
+      OPENAI_OAUTH_PUBLIC_ENABLED: "1",
     };
 
     const statusBefore = await worker.fetch(
@@ -1281,12 +1368,15 @@ describe("Cloudflare Worker D1 inventory & operator contract (Issue #89)", () =>
       expect(callbackRes.status).toBe(200);
       expect(await callbackRes.text()).toContain("hexa-openai-oauth");
 
-      // Encrypted D1 row must never contain raw tokens in plaintext
+      // Encrypted D1 row must never contain raw tokens or id_token in plaintext
       expect(db.openaiOAuthConnections).toHaveLength(1);
       const storedCipher = String(db.openaiOAuthConnections[0].token_ciphertext);
+      const storedIdTokenCipher = String(db.openaiOAuthConnections[0].id_token_ciphertext);
       expect(storedCipher.startsWith("v1.")).toBe(true);
       expect(storedCipher).not.toContain("chatgpt-oauth-secret-access");
       expect(storedCipher).not.toContain("chatgpt-oauth-secret-refresh");
+      expect(storedIdTokenCipher.startsWith("v1.")).toBe(true);
+      expect(storedIdTokenCipher).not.toContain(mockIdToken);
 
       const statusAfter = await worker.fetch(
         new Request("https://crm.nix-0.com/api/ai/openai/status", {
@@ -1328,6 +1418,419 @@ describe("Cloudflare Worker D1 inventory & operator contract (Issue #89)", () =>
       );
       expect(discRes.status).toBe(200);
       expect(db.openaiOAuthConnections).toHaveLength(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("enforces OIDC hardening: dynamic issued client_id, sub mismatch, JWKS rotation, CAS refresh, multi-user isolation, and public pause fallback", async () => {
+    clearOpenAiJwksCache();
+    const db = new FakeD1Database();
+    const masterKey = "test-encryption-secret-for-d1-hardening";
+    const envPublicEnabled: Env = {
+      ...makeEnv(db),
+      HEXA_MASTER_ENCRYPTION_KEY: masterKey,
+      OPENAI_OAUTH_CLIENT_ID: "oaiapp_shared_crm",
+      OPENAI_OAUTH_PUBLIC_ENABLED: "1",
+    };
+
+    const adminToken = ((await (await rpcCall(envPublicEnabled, "login", { username: "admin", pin: "1234" })).json()) as { token: string }).token;
+    const cajeroToken = ((await (await rpcCall(envPublicEnabled, "login", { username: "cajero", pin: "0000" })).json()) as { token: string }).token;
+
+    const makeRsaSigner = async (kid: string) => {
+      const pair = await crypto.subtle.generateKey(
+        {
+          name: "RSASSA-PKCS1-v1_5",
+          modulusLength: 2048,
+          publicExponent: new Uint8Array([1, 0, 1]),
+          hash: "SHA-256",
+        },
+        true,
+        ["sign", "verify"],
+      );
+      const pubJwk = (await crypto.subtle.exportKey("jwk", pair.publicKey)) as JsonWebKey & {
+        kid?: string;
+        use?: string;
+        alg?: string;
+      };
+      pubJwk.kid = kid;
+      pubJwk.use = "sig";
+      pubJwk.alg = "RS256";
+      return {
+        pubJwk,
+        sign: async (claims: Record<string, unknown>) => {
+          const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT", kid })).toString("base64url");
+          const body = Buffer.from(JSON.stringify(claims)).toString("base64url");
+          const sig = new Uint8Array(
+            await crypto.subtle.sign("RSASSA-PKCS1-v1_5", pair.privateKey, new TextEncoder().encode(`${header}.${body}`)),
+          );
+          return `${header}.${body}.${Buffer.from(sig).toString("base64url")}`;
+        },
+      };
+    };
+
+    const key1 = await makeRsaSigner("rot-k1");
+    const key2 = await makeRsaSigner("rot-k2");
+    let activeKeys: JsonWebKey[] = [key1.pubJwk];
+    let jwksFetchCount = 0;
+
+    const originalFetch = globalThis.fetch;
+    try {
+      // 1. Dynamic loopback callback without issued client_id must reject with 400
+      const envLoopbackDyn: Env = {
+        ...makeEnv(db),
+        HEXA_MASTER_ENCRYPTION_KEY: masterKey,
+      };
+      const dynConnect = await worker.fetch(
+        new Request("http://127.0.0.1:1420/api/ai/openai/connect", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+        envLoopbackDyn,
+      );
+      expect(dynConnect.status).toBe(200);
+      const dynState = new URL(((await dynConnect.json()) as { authorization_url: string }).authorization_url).searchParams.get("state")!;
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u === "https://auth.openai.com/api/accounts/oauth/token") {
+          return Response.json({
+            access_token: "at-dyn",
+            expires_in: 3600,
+            // Missing client_id
+            id_token: "a.b.c",
+          });
+        }
+        throw new Error(`Unexpected fetch: ${u}`);
+      }) as typeof fetch;
+
+      const badDynCb = await worker.fetch(
+        new Request(`http://127.0.0.1:1420/api/ai/openai/callback?state=${encodeURIComponent(dynState)}&code=dyn-code`),
+        envLoopbackDyn,
+      );
+      expect(badDynCb.status).toBe(400);
+      expect(db.openaiOAuthConnections).toHaveLength(0);
+
+      // 2. Admin connects with key1, then JWKS rotates to key2 before cajero connects
+      const connectAdmin1 = await worker.fetch(
+        new Request("https://crm.nix-0.com/api/ai/openai/connect", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+        envPublicEnabled,
+      );
+      const adminAuthUrl = new URL(((await connectAdmin1.json()) as { authorization_url: string }).authorization_url);
+      const adminState1 = adminAuthUrl.searchParams.get("state")!;
+      const adminNonce1 = adminAuthUrl.searchParams.get("nonce")!;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const adminToken1 = await key1.sign({
+        iss: "https://auth.openai.com",
+        aud: "oaiapp_shared_crm",
+        sub: "sub_admin",
+        email: "admin@tienda.es",
+        nonce: adminNonce1,
+        iat: nowSec,
+        exp: nowSec + 300,
+      });
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u === "https://auth.openai.com/.well-known/openid-configuration") {
+          return Response.json({ issuer: "https://auth.openai.com", jwks_uri: "https://auth.openai.com/.well-known/jwks.json" });
+        }
+        if (u === "https://auth.openai.com/.well-known/jwks.json") {
+          jwksFetchCount += 1;
+          return Response.json({ keys: activeKeys });
+        }
+        if (u === "https://auth.openai.com/api/accounts/oauth/token") {
+          return Response.json({
+            access_token: "at_admin_1",
+            refresh_token: "rt_admin_1",
+            expires_in: 3600,
+            scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+            id_token: adminToken1,
+          });
+        }
+        if (u === "https://auth.openai.com/api/accounts/oauth/revoke") {
+          return new Response("", { status: 200 });
+        }
+        throw new Error(`Unexpected fetch: ${u}`);
+      }) as typeof fetch;
+
+      const adminCb1 = await worker.fetch(
+        new Request(`https://crm.nix-0.com/api/ai/openai/callback?state=${encodeURIComponent(adminState1)}&code=c-admin-1`),
+        envPublicEnabled,
+      );
+      expect(adminCb1.status).toBe(200);
+      expect(jwksFetchCount).toBe(1);
+
+      // 3. Reconnecting admin with a different sub (without disconnect) must reject with 400 and keep sub_admin
+      const connectAdminSwap = await worker.fetch(
+        new Request("https://crm.nix-0.com/api/ai/openai/connect", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+        envPublicEnabled,
+      );
+      const swapAuthUrl = new URL(((await connectAdminSwap.json()) as { authorization_url: string }).authorization_url);
+      const swapState = swapAuthUrl.searchParams.get("state")!;
+      const swapNonce = swapAuthUrl.searchParams.get("nonce")!;
+      const swapIdToken = await key1.sign({
+        iss: "https://auth.openai.com",
+        aud: "oaiapp_shared_crm",
+        sub: "sub_intruder",
+        email: "evil@tienda.es",
+        nonce: swapNonce,
+        iat: nowSec,
+        exp: nowSec + 300,
+      });
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u === "https://auth.openai.com/api/accounts/oauth/token") {
+          return Response.json({
+            access_token: "at_intruder",
+            refresh_token: "rt_intruder",
+            expires_in: 3600,
+            scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+            id_token: swapIdToken,
+          });
+        }
+        throw new Error(`Unexpected fetch: ${u}`);
+      }) as typeof fetch;
+
+      const swapCb = await worker.fetch(
+        new Request(`https://crm.nix-0.com/api/ai/openai/callback?state=${encodeURIComponent(swapState)}&code=c-swap`),
+        envPublicEnabled,
+      );
+      expect(swapCb.status).toBe(400);
+      expect(await swapCb.text()).toContain("no coincide con la vinculada previamente");
+      expect(db.openaiOAuthConnections[0].account_sub).toBe("sub_admin");
+      expect(db.openaiOAuthConnections[0].account_email).toBe("admin@tienda.es");
+
+      // 4. Rotate JWKS to key2 and connect cajero (user_id = 2) -> exercises JWKS cache refresh + multi-user isolation
+      activeKeys = [key2.pubJwk];
+      const connectCajero = await worker.fetch(
+        new Request("https://crm.nix-0.com/api/ai/openai/connect", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${cajeroToken}` },
+        }),
+        envPublicEnabled,
+      );
+      const cajeroAuthUrl = new URL(((await connectCajero.json()) as { authorization_url: string }).authorization_url);
+      const cajeroState = cajeroAuthUrl.searchParams.get("state")!;
+      const cajeroNonce = cajeroAuthUrl.searchParams.get("nonce")!;
+      const cajeroIdToken = await key2.sign({
+        iss: "https://auth.openai.com",
+        aud: "oaiapp_shared_crm",
+        sub: "sub_cajero",
+        email: "cajero@tienda.es",
+        nonce: cajeroNonce,
+        iat: nowSec,
+        exp: nowSec + 300,
+      });
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u === "https://auth.openai.com/.well-known/openid-configuration") {
+          return Response.json({ issuer: "https://auth.openai.com", jwks_uri: "https://auth.openai.com/.well-known/jwks.json" });
+        }
+        if (u === "https://auth.openai.com/.well-known/jwks.json") {
+          jwksFetchCount += 1;
+          return Response.json({ keys: activeKeys });
+        }
+        if (u === "https://auth.openai.com/api/accounts/oauth/token") {
+          return Response.json({
+            access_token: "at_cajero_1",
+            refresh_token: "rt_cajero_1",
+            expires_in: 3600,
+            scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+            id_token: cajeroIdToken,
+          });
+        }
+        if (u === "https://auth.openai.com/api/accounts/oauth/revoke") {
+          return new Response("", { status: 200 });
+        }
+        throw new Error(`Unexpected fetch: ${u}`);
+      }) as typeof fetch;
+
+      const cajeroCb = await worker.fetch(
+        new Request(`https://crm.nix-0.com/api/ai/openai/callback?state=${encodeURIComponent(cajeroState)}&code=c-cajero`),
+        envPublicEnabled,
+      );
+      expect(cajeroCb.status).toBe(200);
+      expect(jwksFetchCount).toBe(2);
+      expect(db.openaiOAuthConnections).toHaveLength(2);
+
+      const adminStatus = await (
+        await worker.fetch(
+          new Request("https://crm.nix-0.com/api/ai/openai/status", { headers: { Authorization: `Bearer ${adminToken}` } }),
+          envPublicEnabled,
+        )
+      ).json();
+      const cajeroStatus = await (
+        await worker.fetch(
+          new Request("https://crm.nix-0.com/api/ai/openai/status", { headers: { Authorization: `Bearer ${cajeroToken}` } }),
+          envPublicEnabled,
+        )
+      ).json();
+      expect(adminStatus).toMatchObject({ connected: true, account_email: "admin@tienda.es" });
+      expect(cajeroStatus).toMatchObject({ connected: true, account_email: "cajero@tienda.es" });
+
+      // 5. Public pause blocks OAuth inference when flag disabled while falling back to OPENAI_API_KEY in auto mode
+      const envPublicPausedWithKey: Env = {
+        ...makeEnv(db),
+        HEXA_MASTER_ENCRYPTION_KEY: masterKey,
+        OPENAI_OAUTH_CLIENT_ID: "oaiapp_shared_crm",
+        OPENAI_API_KEY: "sk-fallback-key",
+      };
+      await rpcCall(envPublicPausedWithKey, "update_settings", { partial: { ai_provider: "openai_oauth" } }, adminToken);
+      const blockedStream = await worker.fetch(
+        new Request("https://crm.nix-0.com/api/ai/stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+          body: JSON.stringify({ messages: [{ role: "user", content: "Hola" }] }),
+        }),
+        envPublicPausedWithKey,
+      );
+      expect(blockedStream.status).toBe(503);
+      expect(((await blockedStream.json()) as { error: string }).error).toMatch(/pausado/i);
+
+      await rpcCall(envPublicPausedWithKey, "update_settings", { partial: { ai_provider: "auto" } }, adminToken);
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        expect(u).toBe("https://api.openai.com/v1/chat/completions");
+        expect((init?.headers as Record<string, string>)?.Authorization).toBe("Bearer sk-fallback-key");
+        return new Response('data: {"choices":[{"delta":{"content":"Fallback OK"}}]}\n\ndata: [DONE]\n\n', {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }) as typeof fetch;
+      const fallbackStream = await worker.fetch(
+        new Request("https://crm.nix-0.com/api/ai/stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+          body: JSON.stringify({ messages: [{ role: "user", content: "Hola" }] }),
+        }),
+        envPublicPausedWithKey,
+      );
+      expect(fallbackStream.status).toBe(200);
+      expect(await fallbackStream.text()).toContain("Fallback OK");
+
+      // 6. Concurrent refresh serialization (same isolate) + cross-isolate CAS conflict recovery
+      const expiredCipher = await encryptOAuthPayload(
+        JSON.stringify({
+          access_token: "at_expired",
+          refresh_token: "rt_old",
+          expires_at: Date.now() - 10_000,
+          scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+          client_id: "oaiapp_shared_crm",
+          account_email: "admin@tienda.es",
+          account_sub: "sub_admin",
+        }),
+        masterKey,
+      );
+      const adminConn = db.openaiOAuthConnections.find((r) => Number(r.user_id) === 1)!;
+      adminConn.token_ciphertext = expiredCipher;
+      adminConn.expires_at = Date.now() - 10_000;
+
+      let refreshCalls = 0;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u === "https://auth.openai.com/api/accounts/oauth/token") {
+          refreshCalls += 1;
+          await new Promise((r) => setTimeout(r, 15));
+          return Response.json({
+            access_token: "at_refreshed_single",
+            refresh_token: "rt_rotated_1",
+            expires_in: 3600,
+            scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+          });
+        }
+        throw new Error(`Unexpected fetch: ${u}`);
+      }) as typeof fetch;
+
+      const [r1, r2] = await Promise.all([
+        worker.fetch(
+          new Request("https://crm.nix-0.com/api/ai/openai/status", { headers: { Authorization: `Bearer ${adminToken}` } }),
+          envPublicEnabled,
+        ),
+        worker.fetch(
+          new Request("https://crm.nix-0.com/api/ai/openai/status", { headers: { Authorization: `Bearer ${adminToken}` } }),
+          envPublicEnabled,
+        ),
+      ]);
+      expect(r1.status).toBe(200);
+      expect(r2.status).toBe(200);
+      expect(refreshCalls).toBe(1);
+
+      // Cross-isolate CAS conflict: another isolate updates DB while our refresh is in flight -> CAS changes===0 -> recover winner token
+      const expiredCipher2 = await encryptOAuthPayload(
+        JSON.stringify({
+          access_token: "at_expired_2",
+          refresh_token: "rt_old_2",
+          expires_at: Date.now() - 10_000,
+          scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+          client_id: "oaiapp_shared_crm",
+          account_email: "admin@tienda.es",
+          account_sub: "sub_admin",
+        }),
+        masterKey,
+      );
+      const winnerCipher = await encryptOAuthPayload(
+        JSON.stringify({
+          access_token: "at_winner_from_other_isolate",
+          refresh_token: "rt_winner_2",
+          expires_at: Date.now() + 3_600_000,
+          scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+          client_id: "oaiapp_shared_crm",
+          account_email: "admin@tienda.es",
+          account_sub: "sub_admin",
+        }),
+        masterKey,
+      );
+      adminConn.token_ciphertext = expiredCipher2;
+      adminConn.expires_at = Date.now() - 10_000;
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        if (u === "https://auth.openai.com/api/accounts/oauth/token") {
+          // Simulate concurrent isolate committing winnerCipher first
+          adminConn.token_ciphertext = winnerCipher;
+          adminConn.expires_at = Date.now() + 3_600_000;
+          return Response.json({
+            access_token: "at_stale_loser",
+            refresh_token: "rt_stale_loser",
+            expires_in: 3600,
+          });
+        }
+        if (u === "https://api.openai.com/v1/models") {
+          expect(init?.headers).toMatchObject({
+            Authorization: "Bearer at_winner_from_other_isolate",
+          });
+          return Response.json({ models: [{ slug: "gpt-5.4-mini", visibility: "list" }] });
+        }
+        throw new Error(`Unexpected fetch: ${u}`);
+      }) as typeof fetch;
+
+      const casHealth = await rpcCall(envPublicEnabled, "ollama_health", {}, adminToken);
+      expect(casHealth.status).toBe(200);
+      expect(await casHealth.json()).toMatchObject({ ok: true, provider: "openai_oauth" });
+      // Must NOT have overwritten winnerCipher
+      expect(adminConn.token_ciphertext).toBe(winnerCipher);
+
+      // 7. Admin disconnect only deletes admin's row; cajero's row stays intact
+      globalThis.fetch = (async () => new Response("", { status: 200 })) as typeof fetch;
+      const discAdmin = await worker.fetch(
+        new Request("https://crm.nix-0.com/api/ai/openai/disconnect", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+        envPublicEnabled,
+      );
+      expect(discAdmin.status).toBe(200);
+      expect(db.openaiOAuthConnections).toHaveLength(1);
+      expect(Number(db.openaiOAuthConnections[0].user_id)).toBe(2);
     } finally {
       globalThis.fetch = originalFetch;
     }

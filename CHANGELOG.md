@@ -11,6 +11,7 @@ y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Added
 
+- **Migración D1 `0007_oauth_hardening.sql` y paridad PostgreSQL para OAuth multiusuario (#108):** migra `openai_oauth_connections` a clave primaria compuesta `(user_id, client_id)` con columna `id_token_ciphertext` tanto en D1 (`workers/cloudflare/migrations/0007_oauth_hardening.sql`, verificado `0006 -> 0007` en `scripts/verify-d1-e2e.mjs`) como en PostgreSQL (`initDb()` idempotente inspeccionando `pg_constraint`), y añade aviso de privacidad/consentimiento, indicador de pausa pública y enlaces a uso/límites en *Ajustes → Asistente IA* (`src/routes/ajustes/+page.svelte`).
 - **Job CI `rust-tauri` (#65):** añade validación automática en `.github/workflows/ci.yml` con Rust `1.96.0`, dependencias WebKitGTK/Tauri en Linux, `cargo check --locked`, `cargo test --locked` y `cargo audit --deny warnings` cuando cambia `src-tauri/**` o en `push`/`workflow_dispatch`, junto con su documentación en `docs/RELEASES.md` y `docs/TAURI_PARITY.md`.
 - **Tests de seguridad y regresión Rust/Dev-server (#83, #85, #93, #110):** añade pruebas unitarias en `src-tauri` para expiración de contraseñas temporales (`+00:00` y `Z`), rechazo de sidecar `-wal`/DB corrupto en `db::open_db`, cálculo de fechas locales/DST con `jiff::Zoned` y deserialización `serde_json` con anidamiento profundo, payloads malformados y claves no-ASCII; amplía `src/lib/security/dev-server-config.test.ts` a todos los scripts de `package.json` y `.github/workflows/*.yml`.
 
@@ -22,6 +23,12 @@ y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Security
 
+- **Endurecimiento completo OIDC/SIWC, CAS multi-isolate y pausa pública por defecto (#108):**
+  - Refresca `jwksCache` una única vez ante rotación/desconocimiento de `kid` en `verifyOpenAiIdToken`.
+  - Exige `client_id` emitido no dinámico (`callbackClientId || data.client_id !== "dynamic_agent_client"`) y rechaza con HTTP 400 discrepancias entre `callbackClientId` y `data.client_id`.
+  - Almacena el `id_token` cifrado con AES-256-GCM en `id_token_ciphertext`, verifica coincidencia de `account_sub` en reconexiones para `(user_id, client_id)` y resuelve el `client_id` activo por `configuredClientId || latest updated_at`.
+  - Serializa el refresh rotatorio con mutex local `inFlightRefresh` por `(user_id, client_id)` + actualización condicional CAS (`WHERE user_id = ? AND client_id = ? AND token_ciphertext = ?`) y recuperación por relectura ante conflictos entre isolates.
+  - Pausa Sign in with ChatGPT en orígenes HTTPS públicos por defecto mediante `OPENAI_OAUTH_PUBLIC_ENABLED` (`"1"` / `"true"`), manteniendo operativos `localhost`/`127.0.0.1`, `OPENAI_API_KEY` y Ollama, con pruebas unitarias y de Worker (`src/lib/ai/openai-oauth.test.ts`, `src/lib/ai/provider.test.ts`, `src/lib/api/cloudflare-worker.test.ts`).
 - **Protección CSRF/Origin sensible a rutas en SvelteKit 3 (#84):** delega la matriz CSRF en `src/hooks.server.ts` (`isSameOriginMutationAllowed`, `isStatelessApiPath`) con rechazo `403` estricto ante mutaciones cross-origin (JSON, `text/plain`, formularios, `Sec-Fetch-Site` distinto de `same-origin` y `Origin: null`) sobre rutas con cookies (`/api/storage/google-drive/*` y rutas no API), manteniendo abiertos los endpoints stateless Bearer/HMAC/token (`/api/rpc`, `/api/v1/*`, `/api/whatsapp/*`, `/api/ai/*`) para clientes Tauri (`tauri://localhost`), operadores remotos, MCP y webhooks GOWA, cubierto por `src/lib/security/csrf-origin.test.ts`.
 
 ---

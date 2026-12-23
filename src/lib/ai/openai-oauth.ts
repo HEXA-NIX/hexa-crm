@@ -11,6 +11,42 @@ export const OPENAI_OAUTH_RESOURCE = "https://api.openai.com/v1";
 export const OPENAI_OAUTH_DYNAMIC_CLIENT_ID = "dynamic_agent_client";
 export const OPENAI_OAUTH_SCOPES =
   "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+export const OPENAI_OAUTH_PUBLIC_PAUSED_MSG =
+  "Sign in with ChatGPT (OAuth) está pausado temporalmente en dominios públicos hasta confirmar la aprobación de la aplicación en OpenAI. Usa OPENAI_API_KEY u Ollama en Ajustes → Asistente IA.";
+
+export class OpenAiOAuthValidationError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status = 400) {
+    super(message);
+    this.name = "OpenAiOAuthValidationError";
+    this.status = status;
+  }
+}
+
+export function isOpenAiOAuthPublicEnabled(flag?: string | null): boolean {
+  const normalized = (flag ?? "").trim().toLowerCase();
+  return normalized === "1" || normalized === "true";
+}
+
+export function isOpenAiOAuthAllowedForOrigin(
+  requestUrl: URL | string | null | undefined,
+  publicEnabledFlag?: string | null,
+): boolean {
+  if (isOpenAiOAuthPublicEnabled(publicEnabledFlag)) return true;
+  if (!requestUrl) return false;
+  let hostname = "";
+  if (typeof requestUrl === "string") {
+    try {
+      hostname = new URL(requestUrl).hostname;
+    } catch {
+      return false;
+    }
+  } else {
+    hostname = requestUrl.hostname;
+  }
+  return isLoopbackHost(hostname);
+}
 
 export type OpenAiOAuthCredential = {
   access_token: string;
@@ -18,6 +54,7 @@ export type OpenAiOAuthCredential = {
   expires_at: number;
   scope: string;
   client_id: string;
+  id_token?: string;
   account_email?: string;
   account_sub?: string;
 };
@@ -191,10 +228,17 @@ function decodeBase64UrlJson(segment: string, label: string): Record<string, unk
 async function fetchOpenAiJwks(
   jwksUri: string | undefined,
   fetchImpl: typeof fetch,
+  opts?: { forceRefresh?: boolean },
 ): Promise<JsonWebKey[]> {
   const useCache = fetchImpl === fetch;
   const cacheKey = jwksUri || OPENAI_OIDC_DISCOVERY_URL;
-  if (useCache && jwksCache && jwksCache.url === cacheKey && jwksCache.expiresAt > Date.now()) {
+  if (
+    !opts?.forceRefresh &&
+    useCache &&
+    jwksCache &&
+    jwksCache.url === cacheKey &&
+    jwksCache.expiresAt > Date.now()
+  ) {
     return jwksCache.keys;
   }
 
@@ -266,7 +310,7 @@ export async function verifyOpenAiIdToken(
   const rawToken = (args.idToken ?? "").trim();
   const parts = rawToken.split(".");
   if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
-    throw new Error("El id_token de OpenAI no tiene formato JWT válido.");
+    throw new OpenAiOAuthValidationError("El id_token de OpenAI no tiene formato JWT válido.", 400);
   }
   const [headerB64, payloadB64, signatureB64] = parts;
   const header = decodeBase64UrlJson(headerB64, "header");
@@ -274,23 +318,37 @@ export async function verifyOpenAiIdToken(
 
   const alg = typeof header.alg === "string" ? header.alg : "";
   if (alg === "none" || !(alg in JWT_ALG_PARAMS)) {
-    throw new Error(`Algoritmo de firma del id_token no soportado: ${alg || "vacío"}.`);
+    throw new OpenAiOAuthValidationError(
+      `Algoritmo de firma del id_token no soportado: ${alg || "vacío"}.`,
+      400,
+    );
   }
   const supportedAlg = alg as SupportedJwtAlg;
   const spec = JWT_ALG_PARAMS[supportedAlg];
 
   const signature = base64UrlToBytes(signatureB64);
-  const keys = await fetchOpenAiJwks(args.jwksUri, fetchImpl);
+  let keys = await fetchOpenAiJwks(args.jwksUri, fetchImpl);
   const headerKid = typeof header.kid === "string" && header.kid.trim() ? header.kid.trim() : "";
+
+  const findCompatibleByKid = (candidateKeys: JsonWebKey[], kid: string): JsonWebKey | undefined =>
+    candidateKeys.find((k) => {
+      const candidate = k as JsonWebKey & { kid?: unknown; use?: unknown; alg?: unknown; crv?: unknown };
+      return candidate.kid === kid && isCompatibleJwk(candidate, supportedAlg, spec);
+    });
 
   let selectedJwk: JsonWebKey | undefined;
   if (headerKid) {
-    selectedJwk = keys.find((k) => {
-      const candidate = k as JsonWebKey & { kid?: unknown; use?: unknown; alg?: unknown; crv?: unknown };
-      return candidate.kid === headerKid && isCompatibleJwk(candidate, supportedAlg, spec);
-    });
+    selectedJwk = findCompatibleByKid(keys, headerKid);
     if (!selectedJwk) {
-      throw new Error(`No se encontró una clave JWKS compatible para kid="${headerKid}".`);
+      clearOpenAiJwksCache();
+      keys = await fetchOpenAiJwks(args.jwksUri, fetchImpl, { forceRefresh: true });
+      selectedJwk = findCompatibleByKid(keys, headerKid);
+    }
+    if (!selectedJwk) {
+      throw new OpenAiOAuthValidationError(
+        `No se encontró una clave JWKS compatible para kid="${headerKid}".`,
+        400,
+      );
     }
   } else {
     const compatible = keys.filter((k) =>
@@ -301,7 +359,10 @@ export async function verifyOpenAiIdToken(
       ),
     );
     if (compatible.length !== 1) {
-      throw new Error("El id_token no especifica kid y el JWKS no tiene una única clave compatible.");
+      throw new OpenAiOAuthValidationError(
+        "El id_token no especifica kid y el JWKS no tiene una única clave compatible.",
+        400,
+      );
     }
     selectedJwk = compatible[0];
   }
@@ -310,61 +371,70 @@ export async function verifyOpenAiIdToken(
   try {
     cryptoKey = await crypto.subtle.importKey("jwk", selectedJwk, spec.importParams, false, ["verify"]);
   } catch {
-    throw new Error("No se pudo importar la clave pública JWKS de OpenAI.");
+    throw new OpenAiOAuthValidationError("No se pudo importar la clave pública JWKS de OpenAI.", 400);
   }
 
   const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
   const validSignature = await crypto.subtle.verify(spec.verifyParams, cryptoKey, signature, signingInput);
   if (!validSignature) {
-    throw new Error("La firma criptográfica del id_token de OpenAI no es válida.");
+    throw new OpenAiOAuthValidationError("La firma criptográfica del id_token de OpenAI no es válida.", 400);
   }
 
   const expectedIssuer = (args.expectedIssuer ?? OPENAI_OIDC_ISSUER).trim();
   if (claims.iss !== expectedIssuer) {
-    throw new Error("El emisor (iss) del id_token de OpenAI no es válido.");
+    throw new OpenAiOAuthValidationError("El emisor (iss) del id_token de OpenAI no es válido.", 400);
   }
 
   const expectedClientId = args.expectedClientId.trim();
   if (!expectedClientId) {
-    throw new Error("Falta el client_id esperado para validar el id_token.");
+    throw new OpenAiOAuthValidationError("Falta el client_id esperado para validar el id_token.", 400);
   }
   const aud = claims.aud;
   if (typeof aud === "string") {
     if (aud !== expectedClientId) {
-      throw new Error("La audiencia (aud) del id_token de OpenAI no coincide con el client_id.");
+      throw new OpenAiOAuthValidationError(
+        "La audiencia (aud) del id_token de OpenAI no coincide con el client_id.",
+        400,
+      );
     }
   } else if (Array.isArray(aud)) {
     if (!aud.includes(expectedClientId)) {
-      throw new Error("La audiencia (aud) del id_token de OpenAI no incluye el client_id.");
+      throw new OpenAiOAuthValidationError(
+        "La audiencia (aud) del id_token de OpenAI no incluye el client_id.",
+        400,
+      );
     }
     if (aud.length > 1 && claims.azp !== expectedClientId) {
-      throw new Error("El claim azp del id_token de OpenAI no coincide con el client_id.");
+      throw new OpenAiOAuthValidationError(
+        "El claim azp del id_token de OpenAI no coincide con el client_id.",
+        400,
+      );
     }
   } else {
-    throw new Error("Falta la audiencia (aud) en el id_token de OpenAI.");
+    throw new OpenAiOAuthValidationError("Falta la audiencia (aud) en el id_token de OpenAI.", 400);
   }
 
   const nowMs = args.nowMs ?? Date.now();
   if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp) || claims.exp * 1000 <= nowMs - CLOCK_SKEW_MS) {
-    throw new Error("El id_token de OpenAI ha caducado.");
+    throw new OpenAiOAuthValidationError("El id_token de OpenAI ha caducado.", 400);
   }
   if (claims.nbf !== undefined) {
     if (typeof claims.nbf !== "number" || !Number.isFinite(claims.nbf) || claims.nbf * 1000 > nowMs + CLOCK_SKEW_MS) {
-      throw new Error("El id_token de OpenAI todavía no es válido (nbf).");
+      throw new OpenAiOAuthValidationError("El id_token de OpenAI todavía no es válido (nbf).", 400);
     }
   }
   if (claims.iat !== undefined) {
     if (typeof claims.iat !== "number" || !Number.isFinite(claims.iat) || claims.iat * 1000 > nowMs + MAX_FUTURE_IAT_MS) {
-      throw new Error("La marca temporal iat del id_token de OpenAI no es válida.");
+      throw new OpenAiOAuthValidationError("La marca temporal iat del id_token de OpenAI no es válida.", 400);
     }
   }
   if (typeof claims.sub !== "string" || !claims.sub.trim()) {
-    throw new Error("El id_token de OpenAI no contiene un identificador sub válido.");
+    throw new OpenAiOAuthValidationError("El id_token de OpenAI no contiene un identificador sub válido.", 400);
   }
 
   const expectedNonce = (args.expectedNonce ?? "").trim();
   if (expectedNonce && claims.nonce !== expectedNonce) {
-    throw new Error("El nonce del id_token de OpenAI no coincide con la sesión iniciada.");
+    throw new OpenAiOAuthValidationError("El nonce del id_token de OpenAI no coincide con la sesión iniciada.", 400);
   }
 
   return claims;
@@ -387,17 +457,41 @@ export async function exchangeOpenAiCode(
     redirectUri: string;
     codeVerifier: string;
     clientId: string;
+    callbackClientId?: string | null;
     clientSecret?: string | null;
     expectedNonce?: string | null;
     jwksUri?: string;
   },
   fetchImpl: typeof fetch = fetch,
 ): Promise<OpenAiOAuthCredential> {
+  const requestedClientId = (args.clientId ?? "").trim();
+  const callbackClientId = (args.callbackClientId ?? "").trim();
+  if (!requestedClientId) {
+    throw new OpenAiOAuthValidationError("Falta el client_id de la sesión OAuth.", 400);
+  }
+  if (callbackClientId === OPENAI_OAUTH_DYNAMIC_CLIENT_ID) {
+    throw new OpenAiOAuthValidationError(
+      "El callback OAuth no devolvió un client_id emitido válido.",
+      400,
+    );
+  }
+  if (
+    requestedClientId !== OPENAI_OAUTH_DYNAMIC_CLIENT_ID &&
+    callbackClientId &&
+    callbackClientId !== requestedClientId
+  ) {
+    throw new OpenAiOAuthValidationError(
+      "El client_id del callback OAuth no coincide con la aplicación registrada.",
+      400,
+    );
+  }
+
+  const tokenRequestClientId = callbackClientId || requestedClientId;
   const params = new URLSearchParams({
     grant_type: "authorization_code",
     code: args.code,
     redirect_uri: args.redirectUri,
-    client_id: args.clientId,
+    client_id: tokenRequestClientId,
     code_verifier: args.codeVerifier,
     resource: OPENAI_OAUTH_RESOURCE,
   });
@@ -417,16 +511,36 @@ export async function exchangeOpenAiCode(
 
   const accessToken = data.access_token;
   const responseClientId = typeof data.client_id === "string" ? data.client_id.trim() : "";
-  if (args.clientId !== OPENAI_OAUTH_DYNAMIC_CLIENT_ID && responseClientId && responseClientId !== args.clientId) {
-    throw new Error("El client_id devuelto por OpenAI no coincide con la aplicación registrada.");
+  if (requestedClientId !== OPENAI_OAUTH_DYNAMIC_CLIENT_ID) {
+    if (responseClientId && responseClientId !== requestedClientId) {
+      throw new OpenAiOAuthValidationError(
+        "El client_id devuelto por OpenAI no coincide con la aplicación registrada.",
+        400,
+      );
+    }
+  } else if (callbackClientId && responseClientId && callbackClientId !== responseClientId) {
+    throw new OpenAiOAuthValidationError(
+      "El client_id devuelto por OpenAI no coincide con el recibido en el callback.",
+      400,
+    );
   }
-  const issuedClientId = responseClientId || args.clientId;
+  const issuedClientId =
+    requestedClientId === OPENAI_OAUTH_DYNAMIC_CLIENT_ID
+      ? callbackClientId || responseClientId
+      : requestedClientId;
+  if (!issuedClientId || issuedClientId === OPENAI_OAUTH_DYNAMIC_CLIENT_ID) {
+    throw new OpenAiOAuthValidationError(
+      "OpenAI no emitió un client_id válido para completar el registro dinámico.",
+      400,
+    );
+  }
   if (typeof data.id_token !== "string" || !data.id_token.trim()) {
-    throw new Error("OpenAI no devolvió un id_token OIDC verificable.");
+    throw new OpenAiOAuthValidationError("OpenAI no devolvió un id_token OIDC verificable.", 400);
   }
+  const rawIdToken = data.id_token.trim();
   const claims = await verifyOpenAiIdToken(
     {
-      idToken: data.id_token,
+      idToken: rawIdToken,
       expectedNonce: args.expectedNonce,
       expectedClientId: issuedClientId,
       jwksUri: args.jwksUri,
@@ -461,6 +575,7 @@ export async function exchangeOpenAiCode(
     expires_at: Date.now() + ttlSeconds * 1000,
     scope: typeof data.scope === "string" ? data.scope : "",
     client_id: issuedClientId,
+    id_token: rawIdToken,
     account_email: accountEmail,
     account_sub: accountSub,
   };
@@ -479,6 +594,12 @@ export async function refreshOpenAiToken(
   if (!args.credential.refresh_token) {
     throw new Error(
       "La sesión OAuth de ChatGPT ha caducado y no dispone de refresh_token. Vuelve a conectar tu cuenta.",
+    );
+  }
+  if (!args.credential.client_id || args.credential.client_id === OPENAI_OAUTH_DYNAMIC_CLIENT_ID) {
+    throw new OpenAiOAuthValidationError(
+      "La sesión OAuth de ChatGPT no dispone de un client_id válido. Vuelve a conectar tu cuenta.",
+      400,
     );
   }
 

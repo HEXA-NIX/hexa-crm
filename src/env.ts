@@ -14,4 +14,5 @@ export const variables = defineEnvVars({
   HEXA_OLLAMA_URL: { schema: optionalString },
   HEXA_OLLAMA_VISION_MODEL: { schema: optionalString },
   HEXA_PUBLIC_APP_URL: { schema: optionalString },
+  OPENAI_OAUTH_PUBLIC_ENABLED: { schema: optionalString },
 });

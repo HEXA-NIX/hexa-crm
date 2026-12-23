@@ -9,6 +9,7 @@ import {
   createOpenAiAuthorization,
   exchangeOpenAiCode,
   hasDirectPlanScope,
+  isOpenAiOAuthAllowedForOrigin,
   OPENAI_OAUTH_DYNAMIC_CLIENT_ID,
   OPENAI_OAUTH_RESOURCE,
   OPENAI_OIDC_DISCOVERY_URL,
@@ -299,6 +300,7 @@ describe("OpenAI ChatGPT OAuth (PKCE + AES-GCM + OIDC JWKS)", () => {
     );
 
     expect(cred.client_id).toBe("oaiapp_issued_789");
+    expect(cred.id_token).toBe(idToken);
     expect(cred.account_email).toBe("david@example.com");
     expect(cred.account_sub).toBe("user_abc");
     expect(hasDirectPlanScope(cred.scope)).toBe(true);
@@ -380,5 +382,216 @@ describe("OpenAI ChatGPT OAuth (PKCE + AES-GCM + OIDC JWKS)", () => {
     expect(params.get("token")).toBe("rt-123");
     expect(params.get("client_id")).toBe("oaiapp_prod_123");
     expect(params.get("token_type_hint")).toBe("refresh_token");
+  });
+
+  it("refreshes JWKS cache once on unknown kid rotation and fails after single retry if still missing", async () => {
+    const oldSigner = await generateRsaSigner("kid-old");
+    const newSigner = await generateRsaSigner("kid-new");
+    const nowSec = Math.floor(Date.now() / 1000);
+    const payload = {
+      iss: OPENAI_OIDC_ISSUER,
+      aud: "oaiapp_prod_123",
+      sub: "user_rot",
+      nonce: "nonce-rot",
+      iat: nowSec,
+      exp: nowSec + 300,
+    };
+
+    const oldToken = await oldSigner.sign(payload);
+    const newToken = await newSigner.sign(payload);
+    const missingKidToken = await newSigner.sign(payload, { kid: "kid-missing" });
+
+    let jwksFetches = 0;
+    let activeKeys: JsonWebKey[] = [oldSigner.publicJwk];
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === OPENAI_OIDC_DISCOVERY_URL) {
+          return Response.json({ issuer: OPENAI_OIDC_ISSUER, jwks_uri: OPENAI_OIDC_JWKS_URL });
+        }
+        if (url === OPENAI_OIDC_JWKS_URL) {
+          jwksFetches += 1;
+          return Response.json({ keys: activeKeys });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }) as typeof fetch;
+
+      // First call populates jwksCache with kid-old
+      const c1 = await verifyOpenAiIdToken({
+        idToken: oldToken,
+        expectedClientId: "oaiapp_prod_123",
+        expectedNonce: "nonce-rot",
+      });
+      expect(c1.sub).toBe("user_rot");
+      expect(jwksFetches).toBe(1);
+
+      // Rotate key on OpenAI side; jwksCache still holds only kid-old
+      activeKeys = [newSigner.publicJwk];
+      const c2 = await verifyOpenAiIdToken({
+        idToken: newToken,
+        expectedClientId: "oaiapp_prod_123",
+        expectedNonce: "nonce-rot",
+      });
+      expect(c2.sub).toBe("user_rot");
+      expect(jwksFetches).toBe(2);
+
+      // Cached hit for kid-new does not fetch again
+      await verifyOpenAiIdToken({
+        idToken: newToken,
+        expectedClientId: "oaiapp_prod_123",
+        expectedNonce: "nonce-rot",
+      });
+      expect(jwksFetches).toBe(2);
+
+      // Unknown kid triggers exactly one JWKS refresh before failing
+      await expect(
+        verifyOpenAiIdToken({
+          idToken: missingKidToken,
+          expectedClientId: "oaiapp_prod_123",
+          expectedNonce: "nonce-rot",
+        }),
+      ).rejects.toThrow(/kid-missing/);
+      expect(jwksFetches).toBe(3);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("enforces strict issued client_id rules for dynamic and registered callbacks", async () => {
+    const rsa = await generateRsaSigner("dyn-rsa");
+    const nowSec = Math.floor(Date.now() / 1000);
+    const idTokenCb = await rsa.sign({
+      iss: OPENAI_OIDC_ISSUER,
+      aud: "oaiapp_cb_123",
+      sub: "user_dyn",
+      nonce: "nonce-dyn",
+      iat: nowSec,
+      exp: nowSec + 300,
+    });
+
+    // Dynamic flow without issued client_id in callback or token response must reject
+    const noClientIdFetch = async () =>
+      Response.json({
+        access_token: "at-1",
+        expires_in: 3600,
+        id_token: idTokenCb,
+      });
+    await expect(
+      exchangeOpenAiCode(
+        {
+          code: "c1",
+          redirectUri: "http://127.0.0.1:1420/api/ai/openai/callback",
+          codeVerifier: "v1",
+          clientId: OPENAI_OAUTH_DYNAMIC_CLIENT_ID,
+          expectedNonce: "nonce-dyn",
+        },
+        noClientIdFetch as typeof fetch,
+      ),
+    ).rejects.toThrow(/client_id/i);
+
+    // Dynamic flow returning dynamic_agent_client must reject
+    const stillDynamicFetch = async () =>
+      Response.json({
+        access_token: "at-1",
+        expires_in: 3600,
+        client_id: OPENAI_OAUTH_DYNAMIC_CLIENT_ID,
+        id_token: idTokenCb,
+      });
+    await expect(
+      exchangeOpenAiCode(
+        {
+          code: "c2",
+          redirectUri: "http://127.0.0.1:1420/api/ai/openai/callback",
+          codeVerifier: "v1",
+          clientId: OPENAI_OAUTH_DYNAMIC_CLIENT_ID,
+          expectedNonce: "nonce-dyn",
+        },
+        stillDynamicFetch as typeof fetch,
+      ),
+    ).rejects.toThrow(/client_id/i);
+
+    // Dynamic flow where callbackClientId and token response client_id mismatch must reject
+    const mismatchDynFetch = async () =>
+      Response.json({
+        access_token: "at-1",
+        expires_in: 3600,
+        client_id: "oaiapp_other_999",
+        id_token: idTokenCb,
+      });
+    await expect(
+      exchangeOpenAiCode(
+        {
+          code: "c3",
+          redirectUri: "http://127.0.0.1:1420/api/ai/openai/callback",
+          codeVerifier: "v1",
+          clientId: OPENAI_OAUTH_DYNAMIC_CLIENT_ID,
+          callbackClientId: "oaiapp_cb_123",
+          expectedNonce: "nonce-dyn",
+        },
+        mismatchDynFetch as typeof fetch,
+      ),
+    ).rejects.toThrow(/no coincide/i);
+
+    // Dynamic flow where callbackClientId is provided and matches token response succeeds
+    const okDynFetch = async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === OPENAI_OIDC_DISCOVERY_URL) {
+        return Response.json({ issuer: OPENAI_OIDC_ISSUER, jwks_uri: OPENAI_OIDC_JWKS_URL });
+      }
+      if (url === OPENAI_OIDC_JWKS_URL) {
+        return Response.json({ keys: [rsa.publicJwk] });
+      }
+      return Response.json({
+        access_token: "at-cb",
+        refresh_token: "rt-cb",
+        expires_in: 3600,
+        scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+        id_token: idTokenCb,
+      });
+    };
+    const credCb = await exchangeOpenAiCode(
+      {
+        code: "c4",
+        redirectUri: "http://127.0.0.1:1420/api/ai/openai/callback",
+        codeVerifier: "v1",
+        clientId: OPENAI_OAUTH_DYNAMIC_CLIENT_ID,
+        callbackClientId: "oaiapp_cb_123",
+        expectedNonce: "nonce-dyn",
+      },
+      okDynFetch as typeof fetch,
+    );
+    expect(credCb.client_id).toBe("oaiapp_cb_123");
+
+    // Registered app rejects mismatched callbackClientId before hitting token endpoint
+    let calledTokenEndpoint = false;
+    await expect(
+      exchangeOpenAiCode(
+        {
+          code: "c5",
+          redirectUri: "https://crm.nix-0.com/api/ai/openai/callback",
+          codeVerifier: "v1",
+          clientId: "oaiapp_prod_123",
+          callbackClientId: "oaiapp_evil",
+        },
+        (async () => {
+          calledTokenEndpoint = true;
+          return Response.json({});
+        }) as typeof fetch,
+      ),
+    ).rejects.toThrow(/no coincide/i);
+    expect(calledTokenEndpoint).toBe(false);
+  });
+
+  it("enforces OPENAI_OAUTH_PUBLIC_ENABLED on public origins while keeping loopback active", () => {
+    expect(isOpenAiOAuthAllowedForOrigin(new URL("http://localhost:1420/api/ai/openai/connect"), undefined)).toBe(true);
+    expect(isOpenAiOAuthAllowedForOrigin(new URL("http://127.0.0.1:1420/api/ai/openai/connect"), "")).toBe(true);
+    expect(isOpenAiOAuthAllowedForOrigin(new URL("http://[::1]:1420/api/ai/openai/connect"), "0")).toBe(true);
+
+    expect(isOpenAiOAuthAllowedForOrigin(new URL("https://crm.nix-0.com/api/ai/openai/connect"), undefined)).toBe(false);
+    expect(isOpenAiOAuthAllowedForOrigin(new URL("https://crm.nix-0.com/api/ai/openai/connect"), "0")).toBe(false);
+    expect(isOpenAiOAuthAllowedForOrigin(new URL("https://crm.nix-0.com/api/ai/openai/connect"), "false")).toBe(false);
+    expect(isOpenAiOAuthAllowedForOrigin(new URL("https://crm.nix-0.com/api/ai/openai/connect"), "1")).toBe(true);
+    expect(isOpenAiOAuthAllowedForOrigin(new URL("https://crm.nix-0.com/api/ai/openai/connect"), "true")).toBe(true);
   });
 });
