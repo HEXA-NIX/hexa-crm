@@ -91,11 +91,11 @@
   </button>
   {#if required}<input class="sr-only" tabindex="-1" required value={start && end ? `${start}/${end}` : ""}/>{/if}
   {#if open}
-    <div class="range-popover" class:with-presets={showDurations} class:above={openAbove}>
-      {#if showDurations}<aside><p>DURACIÓN</p>{#each [1,2,3,4] as weeks}<button type="button" class:active={durationWeeks === weeks} onclick={() => applyWeeks(weeks as 1|2|3|4)}>{weeks} {weeks === 1 ? "semana" : "semanas"}</button>{/each}<button type="button" class:active={durationWeeks === null}>Personalizado</button></aside>{/if}
+    <div class={["range-popover", showDurations && "with-presets", openAbove && "above"]}>
+      {#if showDurations}<aside><p>DURACIÓN</p>{#each [1,2,3,4] as weeks}<button type="button" class={durationWeeks === weeks ? "active" : undefined} onclick={() => applyWeeks(weeks as 1|2|3|4)}>{weeks} {weeks === 1 ? "semana" : "semanas"}</button>{/each}<button type="button" class={durationWeeks === null ? "active" : undefined}>Personalizado</button></aside>{/if}
       <section class="calendar">
         <header><button type="button" aria-label="Mes anterior" onclick={() => move(-1)}>‹</button><div><strong>Selecciona un intervalo</strong><span>{start ? display(start) : "Fecha inicial"} → {end ? display(end) : "Fecha final"}</span></div><button type="button" aria-label="Mes siguiente" onclick={() => move(1)}>›</button></header>
-        <div class="months">{#each [0,1] as offset}<section><h4>{monthLabel(offset)}</h4><div class="weekdays">{#each ["L","M","X","J","V","S","D"] as day}<span>{day}</span>{/each}</div><div class="days">{#each days(offset) as cell}<div>{#if cell}<button type="button" class:edge={cell.date === start || cell.date === end} class:inside={inRange(cell.date)} onclick={() => choose(cell.date)}>{cell.day}</button>{/if}</div>{/each}</div></section>{/each}</div>
+        <div class="months">{#each [0,1] as offset}<section><h4>{monthLabel(offset)}</h4><div class="weekdays">{#each ["L","M","X","J","V","S","D"] as day}<span>{day}</span>{/each}</div><div class="days">{#each days(offset) as cell}<div>{#if cell}<button type="button" class={{ edge: cell.date === start || cell.date === end, inside: inRange(cell.date) }} onclick={() => choose(cell.date)}>{cell.day}</button>{/if}</div>{/each}</div></section>{/each}</div>
         <footer><div><button type="button" onclick={clear}>Borrar</button>{#if allowOpenEnded}<button type="button" disabled={!start} onclick={applyWithoutEnd}>Sin fecha final</button>{/if}</div><div><button type="button" onclick={() => (open=false)}>Cancelar</button><button type="button" class="apply" disabled={!start || !end} onclick={() => (open=false)}>Aplicar</button></div></footer>
       </section>
     </div>

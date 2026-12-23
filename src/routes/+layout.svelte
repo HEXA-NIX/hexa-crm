@@ -29,7 +29,7 @@
   import { idleTimeoutMs } from "$lib/auth/idle-timeout";
   import { api, WEB_DATA_MODE } from "$lib/api/client";
   import { configureRemoteOperator } from "$lib/api/client";
-  import { page } from "$app/stores";
+  import { page } from "$app/state";
   import { showToast } from "$lib/stores/ui";
   import { isOnboardingDone } from "$lib/onboarding/state";
   import { PRODUCT_DISPLAY_NAME } from "$lib/product";
@@ -138,7 +138,7 @@
 
   // Close mobile nav on route change
   $effect(() => {
-    void $page.url.pathname;
+    void page.url.pathname;
     mobileNavOpen = false;
   });
 
@@ -156,7 +156,7 @@
       if (me) {
         if (me.role === "cliente") {
           setSession(me, token, { companies: [], activeCompanyId: null, remote: $session.remote });
-          if (!$page.url.pathname.startsWith("/portal") && typeof window !== "undefined") {
+          if (!page.url.pathname.startsWith("/portal") && typeof window !== "undefined") {
             window.location.replace("/portal");
           }
           return;
@@ -365,7 +365,7 @@
   }
 </script>
 
-{#if $page.url.pathname.startsWith("/recibir/")}
+{#if page.url.pathname.startsWith("/recibir/")}
   <!-- Bearer-token document intake is intentionally public and does not load the CRM shell. -->
   <main class="min-h-dvh">{@render children()}</main>
 {:else if !$session.ready}
@@ -434,15 +434,15 @@
             <span aria-hidden="true">☰</span>
           </button>
           <div class="app-header-number hidden sm:grid" aria-hidden="true">
-            <span>{sectionNumberFor($page.url.pathname)}</span>
+            <span>{sectionNumberFor(page.url.pathname)}</span>
           </div>
           <div class="min-w-0 border-l border-[var(--color-border)] pl-3 sm:pl-4">
             <p class="app-header-index hidden sm:flex"><span>Espacio de trabajo</span><i></i></p>
             <h1 class="app-header-title editorial-serif truncate text-[var(--color-text)]">
-              {metaFor($page.url.pathname).title}
+              {metaFor(page.url.pathname).title}
             </h1>
             <p class="app-header-subtitle hidden truncate text-[var(--color-muted-dim)] sm:block">
-              {metaFor($page.url.pathname).subtitle}
+              {metaFor(page.url.pathname).subtitle}
             </p>
           </div>
         </div>
@@ -524,7 +524,7 @@
                   {#each $session.companies as company}
                     <button
                       type="button"
-                      class:active={company.id === $session.activeCompanyId}
+                      class={company.id === $session.activeCompanyId ? "active" : undefined}
                       disabled={switchingCompany}
                       onclick={() => onCompanyChange(String(company.id))}
                     >

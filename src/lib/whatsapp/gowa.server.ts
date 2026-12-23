@@ -1,4 +1,4 @@
-import { env } from "$env/dynamic/private";
+import * as env from "$app/env/private";
 
 export type GowaStatus = { connected: boolean; logged_in: boolean; device_id: string; phone?: string };
 

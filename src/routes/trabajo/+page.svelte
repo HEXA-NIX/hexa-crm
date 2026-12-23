@@ -1,7 +1,7 @@
 <script lang="ts">
   import { confirmDialog } from "$lib/stores/confirm-dialog";
   import { onMount } from "svelte";
-  import { page } from "$app/stores";
+  import { page } from "$app/state";
   import { goto } from "$app/navigation";
   import { api } from "$lib/api/client";
   import { session, isAdmin, currentUser } from "$lib/stores/session";
@@ -192,7 +192,7 @@
 
   // Watch URL params for ?project=<id>, ?item=<id> or ?nuevo=1
   $effect(() => {
-    const url = $page.url;
+    const url = page.url;
     const projectParam = url.searchParams.get("project");
     if (projectParam !== null && projectParam !== filterProject) {
       filterProject = projectParam;
@@ -217,10 +217,10 @@
     const currentCid = $session.activeCompanyId;
     if (lastCompanyId !== null && lastCompanyId !== currentCid) {
       filterProject = "";
-      if ($page.url.searchParams.has("project")) {
+      if (page.url.searchParams.has("project")) {
         const url = new URL(window.location.href);
         url.searchParams.delete("project");
-        goto(url.pathname + url.search, { replaceState: true });
+        goto(url.pathname + url.search, { replace: true });
       }
       loadData();
     }
@@ -235,7 +235,7 @@
     } else {
       url.searchParams.delete("project");
     }
-    goto(url.pathname + url.search, { replaceState: true, keepFocus: true });
+    goto(url.pathname + url.search, { replace: true, reset: false });
   }
 
   async function saveQuickTask() {
@@ -303,11 +303,11 @@
   function closeDetailModal() {
     detailModalOpen = false;
     editingItem = null;
-    if ($page.url.searchParams.has("item") || $page.url.searchParams.has("nuevo")) {
+    if (page.url.searchParams.has("item") || page.url.searchParams.has("nuevo")) {
       const url = new URL(window.location.href);
       url.searchParams.delete("item");
       url.searchParams.delete("nuevo");
-      goto(url.pathname + url.search, { replaceState: true });
+      goto(url.pathname + url.search, { replace: true });
     }
   }
 
@@ -757,7 +757,7 @@
 
                     <div class="flex flex-wrap items-center gap-2 shrink-0">
                       {#if item.project_id}
-                        {@const projName = getProjectName(item.project_id)}
+                        {const projName = $derived(getProjectName(item.project_id))}
                         {#if projName}
                           <span class="inline-flex items-center gap-1 rounded-md bg-purple-500/10 border border-purple-400/20 px-2 py-0.5 text-xs font-medium text-[var(--color-purple-bright)]">
                             ◫ {projName}

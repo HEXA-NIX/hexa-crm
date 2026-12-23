@@ -21,8 +21,7 @@
 <th class="px-4 py-3 {align === 'right' ? 'text-right' : ''} {className}" aria-sort={active ? (direction === "asc" ? "ascending" : "descending") : "none"}>
   <button
     type="button"
-    class="inline-flex items-center gap-1.5 text-inherit transition hover:text-[var(--color-text)]"
-    class:justify-end={align === "right"}
+    class={["inline-flex items-center gap-1.5 text-inherit transition hover:text-[var(--color-text)]", align === "right" && "justify-end"]}
     onclick={onclick}
     aria-label="Ordenar por {label}"
   >

@@ -88,18 +88,18 @@
 
 <div class="hexa-date {className}" bind:this={root}>
   <button type="button" class="field hexa-date-trigger" aria-label={ariaLabel} aria-expanded={open} {disabled} onclick={show}>
-    <span class:placeholder={!display}>{display || placeholder}</span>
+    <span class={!display ? "placeholder" : undefined}>{display || placeholder}</span>
     <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4M17 3v4M3 10h18"/></svg>
   </button>
   {#if required}<input class="hexa-date-required" tabindex="-1" aria-hidden="true" required value={value} />{/if}
   {#if open}
-    <div class="hexa-date-popover" class:align-right={align === "right"} class:above={openAbove} role="dialog" aria-label={ariaLabel}>
+    <div class={["hexa-date-popover", align === "right" && "align-right", openAbove && "above"]} role="dialog" aria-label={ariaLabel}>
       <header><button type="button" aria-label={type === "month" ? "Año anterior" : "Mes anterior"} onclick={() => move(-1)}>‹</button><strong>{title}</strong><button type="button" aria-label={type === "month" ? "Año siguiente" : "Mes siguiente"} onclick={() => move(1)}>›</button></header>
       {#if type === "month"}
-        <div class="hexa-month-grid">{#each months as month, index}{@const next = `${cursor.getFullYear()}-${String(index + 1).padStart(2, "0")}`}<button type="button" class:selected={value === next} disabled={!allowed(next)} onclick={() => choose(next)}>{month.slice(0, 3)}</button>{/each}</div>
+        <div class="hexa-month-grid">{#each months as month, index}{const next = $derived(`${cursor.getFullYear()}-${String(index + 1).padStart(2, "0")}`)}<button type="button" class={value === next ? "selected" : undefined} disabled={!allowed(next)} onclick={() => choose(next)}>{month.slice(0, 3)}</button>{/each}</div>
       {:else}
         <div class="hexa-weekdays">{#each weekdays as weekday}<span>{weekday}</span>{/each}</div>
-        <div class="hexa-days">{#each days as cell}<button type="button" class:outside={cell.outside} class:today={cell.date === today} class:selected={value?.slice(0,10) === cell.date} disabled={!allowed(cell.date)} onclick={() => choose(cell.date)}>{cell.day}</button>{/each}</div>
+        <div class="hexa-days">{#each days as cell}<button type="button" class={{ outside: cell.outside, today: cell.date === today, selected: value?.slice(0,10) === cell.date }} disabled={!allowed(cell.date)} onclick={() => choose(cell.date)}>{cell.day}</button>{/each}</div>
       {/if}
       <footer><button type="button" onclick={clear}>Borrar</button>{#if type === "date"}<button type="button" onclick={() => choose(today)}>Hoy</button>{/if}</footer>
     </div>

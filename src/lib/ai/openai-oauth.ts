@@ -160,7 +160,7 @@ export function clearOpenAiJwksCache(): void {
   jwksCache = null;
 }
 
-function base64UrlToBytes(input: string): Uint8Array {
+function base64UrlToBytes(input: string): Uint8Array<ArrayBuffer> {
   if (!input || !/^[A-Za-z0-9_-]+$/.test(input)) {
     throw new Error("Codificación base64url del id_token no válida.");
   }

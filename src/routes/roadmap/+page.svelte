@@ -75,12 +75,12 @@
   {:else if activeItems.length === 0}
     <EmptyState title="No hay trabajo activo planificado" description="Crea una tarea o un hito desde Trabajo y asígnale una fecha objetivo." />
   {:else}
-    {@const sections = [
+    {const sections = $derived([
       { title: "Vencido", hint: "Requiere revisión", tone: "border-rose-400/30", items: overdue },
       { title: "Próximos 7 días", hint: "Foco inmediato", tone: "border-amber-400/30", items: next },
       { title: "Más adelante", hint: "Planificado", tone: "border-cyan-400/25", items: later },
       { title: "Sin fecha", hint: "Pendiente de priorizar", tone: "border-white/10", items: unscheduled },
-    ]}
+    ])}
     {#each sections as section}
       <section>
         <div class="mb-2 flex items-baseline justify-between gap-3 px-1">

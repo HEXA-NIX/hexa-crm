@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, tick } from "svelte";
-  import { page } from "$app/stores";
+  import { page } from "$app/state";
   import { goto } from "$app/navigation";
   import { api } from "$lib/api/client";
   import { session, isAdmin, currentUser, setActiveCompanyLocal } from "$lib/stores/session";
@@ -61,9 +61,9 @@
   import TechnologyBadge from "$lib/components/projects/TechnologyBadge.svelte";
   import AssigneeAvatar from "$lib/components/users/AssigneeAvatar.svelte";
   import { isTaskDueSoon, isTaskOverdue, isTaskPendingWork, sortTasksByDueDate, taskAssigneeId, taskDueDate } from "$lib/work/task-dates";
-  import { browser } from "$app/environment";
+  import { browser } from "$app/env";
 
-  const projectReference = $derived($page.params.id);
+  const projectReference = $derived(page.params.id);
   type ProjectSection = "resumen" | "plan" | "trabajo" | "equipo" | "solicitudes" | "documentos" | "economia" | "actividad";
   const projectSections: { id: ProjectSection; label: string }[] = [
     { id: "resumen", label: "Resumen" },
@@ -76,15 +76,15 @@
     { id: "actividad", label: "Actividad" },
   ];
   const activeProjectSection = $derived.by<ProjectSection>(() => {
-    const requested = $page.url.searchParams.get("seccion");
+    const requested = page.url.searchParams.get("seccion");
     return projectSections.some((section) => section.id === requested) ? requested as ProjectSection : "resumen";
   });
 
   function openProjectSection(section: ProjectSection) {
-    const url = new URL($page.url);
+    const url = new URL(page.url.href);
     if (section === "resumen") url.searchParams.delete("seccion");
     else url.searchParams.set("seccion", section);
-    void goto(`${url.pathname}${url.search}${url.hash}`, { noScroll: true, keepFocus: true });
+    void goto(`${url.pathname}${url.search}${url.hash}`, { reset: false });
   }
 
   let project = $state<WorkProject | null>(null);
@@ -433,9 +433,9 @@
       }
       project = p;
       if (projectReference !== p.uid) {
-        await goto(`/proyectos/${p.uid}${$page.url.search}`, { replaceState: true, noScroll: true });
+        await goto(`/proyectos/${p.uid}${page.url.search}`, { replace: true, reset: false });
       }
-      if ($page.url.searchParams.get("estado") === "pendientes") filterStatus = "pending";
+      if (page.url.searchParams.get("estado") === "pendientes") filterStatus = "pending";
       loading = false;
       void loadSectionData(activeProjectSection, p);
     } catch (err) {
@@ -1982,7 +1982,7 @@
     {#if activeProjectSection === "plan"}
     <ProjectManagementCenter project={project} {tasks} {members} projects={projectsList} mode="plan" onsaved={(saved) => (project = saved)} />
     <Card lift={false} class="mb-6 border border-[var(--color-border)] bg-black/10 p-4" data-project-technical-brief>
-      {@const projectBrief = normalizeProjectBrief(project.brief, project.tech_stack)}
+      {const projectBrief = $derived(normalizeProjectBrief(project.brief, project.tech_stack))}
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div>
           <span class="section-label">DEFINICIÓN DEL PROYECTO</span>
@@ -2052,7 +2052,7 @@
       {#if project.documents.length > 0}
         <div class="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
           {#each project.documents as document (document.id)}
-            {@const href = projectDocumentHref(document)}
+            {const href = $derived(projectDocumentHref(document))}
             <div class="min-w-0 rounded-xl border border-white/[0.07] bg-white/[0.025] p-3">
               <div class="flex items-start justify-between gap-2">
                 <div class="min-w-0">
@@ -2193,8 +2193,8 @@
               <polyline points={economicPlannedPoints} fill="none" stroke="#c084fc" stroke-opacity=".75" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
               <polyline points={economicBilledPoints} fill="none" stroke="#34d399" stroke-opacity=".8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
               {#each economicSeries as point, index (point.month)}
-                {@const x = 36 + index * (648 / Math.max(1, economicSeries.length - 1))}
-                {@const tooltipX = Math.min(558, Math.max(4, x - 79))}
+                {const x = $derived(36 + index * (648 / Math.max(1, economicSeries.length - 1)))}
+                {const tooltipX = $derived(Math.min(558, Math.max(4, x - 79)))}
                 <g class="group cursor-help">
                   <rect x={x - 18} y="22" width="36" height="112" fill="transparent" />
                   <circle cx={x} cy={112 - (point.planned_cents / economicChartMax) * 76} r="2.5" fill="#c084fc" class="transition group-hover:r-4" />
@@ -2445,10 +2445,10 @@
     {:else if viewMode === "lista"}
       <div class="space-y-3">
         {#each parentTasksForView as task (task.id)}
-          {@const subtasks = taskSubtasks(task.id)}
-          {@const visibleChildren = visibleSubtasks(task.id)}
-          {@const completedChildren = subtasks.filter((item) => item.status === "done").length}
-          {@const childProgress = subtasks.length ? Math.round((completedChildren / subtasks.length) * 100) : 0}
+          {const subtasks = $derived(taskSubtasks(task.id))}
+          {const visibleChildren = $derived(visibleSubtasks(task.id))}
+          {const completedChildren = $derived(subtasks.filter((item) => item.status === "done").length)}
+          {const childProgress = $derived(subtasks.length ? Math.round((completedChildren / subtasks.length) * 100) : 0)}
           <Card lift={false} class="relative overflow-visible border p-0 hover:z-50 {taskIsDanger(task) ? 'border-rose-500/60 bg-rose-500/[0.06]' : taskIsDueSoon(task) ? 'border-amber-400/55 bg-amber-500/[0.06]' : 'border-[var(--color-border)] hover:border-[var(--color-border-strong)]'}">
             <div
               role="button"
@@ -2572,7 +2572,7 @@
           onscroll={(event) => (kanbanScrollLeft = event.currentTarget.scrollLeft)}
         >
         {#each visibleKanbanColumns as col, colIndex}
-          {@const colTasks = columnTasks(col.status)}
+          {const colTasks = $derived(columnTasks(col.status))}
           <div
             role="group"
             aria-label={`Columna ${col.label}`}
@@ -2585,10 +2585,10 @@
             <!-- Column Task Cards -->
             <div class="space-y-2 flex-1">
               {#each colTasks as task (task.id)}
-                {@const subtasks = visibleSubtasks(task.id)}
-                {@const allSubtasks = taskSubtasks(task.id)}
-                {@const completedChildren = allSubtasks.filter((item) => item.status === "done").length}
-                {@const childProgress = allSubtasks.length ? Math.round((completedChildren / allSubtasks.length) * 100) : 0}
+                {const subtasks = $derived(visibleSubtasks(task.id))}
+                {const allSubtasks = $derived(taskSubtasks(task.id))}
+                {const completedChildren = $derived(allSubtasks.filter((item) => item.status === "done").length)}
+                {const childProgress = $derived(allSubtasks.length ? Math.round((completedChildren / allSubtasks.length) * 100) : 0)}
                 <Card
                   data-kanban-task-id={task.id}
                   lift={true}
@@ -2966,7 +2966,7 @@
       <div class="flex flex-wrap justify-end gap-2 border-t border-[var(--color-border)] pt-4">
         <Button type="button" variant="ghost" disabled={requestSaving} onclick={() => (requestsModalOpen = false)}>Cancelar</Button>
         {#if editingRequestId}
-          {@const requestToConvert = (project?.requests ?? []).find((item) => item.id === editingRequestId)}
+          {const requestToConvert = $derived((project?.requests ?? []).find((item) => item.id === editingRequestId))}
           <Button type="button" variant="danger" disabled={requestSaving} onclick={() => requestToConvert && deleteProjectRequest(requestToConvert)}>Eliminar</Button>
           {#if requestToConvert && !requestToConvert.task_id && requestForm.status === "accepted"}<Button type="button" variant="secondary" disabled={requestSaving} onclick={() => convertRequestToTask(requestToConvert)}>Enviar al backlog</Button>{/if}
           {#if requestToConvert?.task_id}<Button type="button" variant="secondary" onclick={() => { const linkedTask = tasks.find((item) => item.id === requestToConvert.task_id); requestsModalOpen = false; if (linkedTask) openEditTaskModal(linkedTask); }}>Abrir tarea vinculada</Button>{/if}
@@ -2978,7 +2978,7 @@
       <p class="font-semibold text-[var(--color-text)]">Seguimiento</p>
       <p class="mt-1 text-xs text-[var(--color-muted-dim)]">Anota decisiones, aclaraciones y respuestas del solicitante.</p>
       {#if editingRequestId}
-        {@const currentRequest = (project?.requests ?? []).find((item) => item.id === editingRequestId)}
+        {const currentRequest = $derived((project?.requests ?? []).find((item) => item.id === editingRequestId))}
         <div class="mt-4 max-h-64 space-y-2 overflow-y-auto">
           {#each currentRequest?.messages ?? [] as message (message.id)}
             <div class="rounded-lg border border-white/[0.07] bg-black/20 p-2.5"><div class="flex justify-between gap-2 text-[10px] text-[var(--color-muted-dim)]"><strong class="text-sky-200">{message.author}</strong><span>{formatDate(message.created_at)}</span></div><p class="mt-1 whitespace-pre-line text-xs text-[var(--color-muted)]">{message.text}</p></div>

@@ -1,9 +1,12 @@
-import { env } from "$env/dynamic/private";
+import * as env from "$app/env/private";
 
-function decodeDataUrl(dataUrl: string): { bytes: Uint8Array; mimeType: string } {
+function decodeDataUrl(dataUrl: string): { bytes: Uint8Array<ArrayBuffer>; mimeType: string } {
   const match = /^data:([^;,]+);base64,(.+)$/s.exec(dataUrl);
   if (!match) throw new Error("El audio descargado no tiene un formato válido");
-  return { bytes: new Uint8Array(Buffer.from(match[2], "base64")), mimeType: match[1] };
+  const raw = Buffer.from(match[2], "base64");
+  const bytes = new Uint8Array(new ArrayBuffer(raw.byteLength));
+  bytes.set(raw);
+  return { bytes, mimeType: match[1] };
 }
 
 export async function transcribeAudio(dataUrl: string, fileName: string): Promise<string> {

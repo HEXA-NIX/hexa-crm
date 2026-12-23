@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { page } from "$app/stores";
+  import { page } from "$app/state";
   import { api } from "$lib/api/client";
   import type { Customer, Sale, WorkItem, WorkProject } from "$lib/types";
   import Button from "$lib/components/Button.svelte";
@@ -64,7 +64,7 @@
 
   onMount(async () => {
     await load();
-    if ($page.url.searchParams.get("nuevo") === "1") {
+    if (page.url.searchParams.get("nuevo") === "1") {
       openCreate();
     }
   });
@@ -139,10 +139,10 @@
 {:else}
   <div class="customer-grid grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
     {#each filtered as c}
-      {@const metric = metrics[c.id]}
-      {@const recentSales = sales.filter((sale) => sale.customer_id === c.id && sale.status !== "cancelled").sort((a, b) => b.sold_at.localeCompare(a.sold_at)).slice(0, 3)}
-      {@const customerProjects = projects.filter((project) => project.customer_id === c.id && project.status !== "archived")}
-      {@const customerProjectValue = customerProjects.reduce((sum, project) => sum + project.value_cents, 0)}
+      {const metric = $derived(metrics[c.id])}
+      {const recentSales = $derived(sales.filter((sale) => sale.customer_id === c.id && sale.status !== "cancelled").sort((a, b) => b.sold_at.localeCompare(a.sold_at)).slice(0, 3))}
+      {const customerProjects = $derived(projects.filter((project) => project.customer_id === c.id && project.status !== "archived"))}
+      {const customerProjectValue = $derived(customerProjects.reduce((sum, project) => sum + project.value_cents, 0))}
       <Card>
         <div class="flex items-start justify-between gap-2">
           <div>
@@ -167,8 +167,8 @@
             <div class="mt-3 border-t border-[var(--color-border-soft)] pt-3 text-xs">
               <p class="mb-1 text-[var(--color-muted-dim)]">Proyectos asociados</p>
               {#each customerProjects.slice(0, 3) as project (project.id)}
-                {@const projectTasks = workItems.filter((item) => item.project_id === project.id)}
-                {@const progress = projectTasks.length ? Math.round((projectTasks.filter((item) => item.status === "done").length / projectTasks.length) * 100) : 0}
+                {const projectTasks = $derived(workItems.filter((item) => item.project_id === project.id))}
+                {const progress = $derived(projectTasks.length ? Math.round((projectTasks.filter((item) => item.status === "done").length / projectTasks.length) * 100) : 0)}
                 <a href="/proyectos/{project.uid}" class="flex justify-between gap-2 py-1 text-[var(--color-muted)] hover:text-[var(--color-purple-bright)]">
                   <span class="truncate">{project.name}</span>
                   <span>{progress}% · {formatEUR(project.value_cents)}</span>

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { confirmDialog } from "$lib/stores/confirm-dialog";
   import { onMount } from "svelte";
-  import { page } from "$app/stores";
+  import { page } from "$app/state";
   import { api } from "$lib/api/client";
   import type { Customer, Product, Sale, SaleLineInput } from "$lib/types";
   import { formatEUR, parseEurosInput } from "$lib/money";
@@ -107,10 +107,10 @@
     }
     await load();
     // Acceso rápido "Nueva venta": forzar pestaña TPV
-    if ($page.url.searchParams.get("nuevo") === "1") {
+    if (page.url.searchParams.get("nuevo") === "1") {
       tab = "tpv";
     }
-    const presetCustomerId = Number($page.url.searchParams.get("customerId"));
+    const presetCustomerId = Number(page.url.searchParams.get("customerId"));
     if (presetCustomerId && customers.some((customer) => customer.id === presetCustomerId)) {
       customerId = String(presetCustomerId);
     }
@@ -663,7 +663,7 @@
         </div>
         <ul class="mt-3 space-y-2" data-sale-return-panel>
           {#each selectedSale.lines ?? [] as line}
-            {@const rem = remainingLineQty(line)}
+            {const rem = $derived(remainingLineQty(line))}
             <li class="rounded-xl bg-black/20 px-3 py-2 text-sm">
               <div class="flex flex-wrap justify-between gap-2">
                 <span class="min-w-0 break-words"

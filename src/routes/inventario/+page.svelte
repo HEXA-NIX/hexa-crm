@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { page } from "$app/stores";
+  import { page } from "$app/state";
   import { goto } from "$app/navigation";
   import { api } from "$lib/api/client";
   import type {
@@ -525,10 +525,10 @@
 
   onMount(async () => {
     await load();
-    if ($page.url.searchParams.get("nuevo") === "1") {
+    if (page.url.searchParams.get("nuevo") === "1") {
       openCreate();
     }
-    if ($page.url.searchParams.get("reponer") === "1") {
+    if (page.url.searchParams.get("reponer") === "1") {
       activeTab = "products";
       showReorder = true;
     }
@@ -981,7 +981,7 @@
                 </thead>
                 <tbody>
                   {#each lowStockProducts.slice(0, 8) as p (p.id)}
-                    {@const cover = coverFor(p)}
+                    {const cover = $derived(coverFor(p))}
                     <tr class="border-b border-[var(--color-border-soft)] hover:bg-[var(--color-purple-mist)]">
                       <td class="px-4 py-2.5">
                         <p class="font-medium text-[var(--color-text)]">{p.name}</p>
@@ -1039,7 +1039,7 @@
               </thead>
               <tbody>
                 {#each inventoryMovements.slice(0, 5) as m (m.id)}
-                  {@const badge = movementBadgeInfo(m)}
+                  {const badge = $derived(movementBadgeInfo(m))}
                   <tr class="border-b border-[var(--color-border-soft)] hover:bg-[var(--color-purple-mist)]">
                     <td class="px-4 py-3 text-xs tabular text-[var(--color-muted)]">{formatDate(m.created_at)}</td>
                     <td class="px-4 py-3">
@@ -1204,9 +1204,9 @@
               </thead>
               <tbody>
                 {#each displayedProducts as p (p.id)}
-                  {@const cover = coverFor(p)}
-                  {@const pubInfo = publicationBadge(p.publication_status, p.sales_policy)}
-                  {@const supInfo = supplyBadge(p.supply_status)}
+                  {const cover = $derived(coverFor(p))}
+                  {const pubInfo = $derived(publicationBadge(p.publication_status, p.sales_policy))}
+                  {const supInfo = $derived(supplyBadge(p.supply_status))}
                   <tr class="border-b border-[var(--color-border-soft)] transition hover:bg-[var(--color-purple-mist)]">
                     <td class="px-4 py-3">
                       <p class="font-medium text-[var(--color-text)]">{p.name}</p>
@@ -1351,8 +1351,8 @@
               </thead>
               <tbody>
                 {#each displayedInventoryMovements as m (m.id)}
-                  {@const badge = movementBadgeInfo(m)}
-                  {@const isAlreadyReversed = m.is_reversal || m.movement_type === "reversal" || reversedMovementSet.has(m.id)}
+                  {const badge = $derived(movementBadgeInfo(m))}
+                  {const isAlreadyReversed = $derived(m.is_reversal || m.movement_type === "reversal" || reversedMovementSet.has(m.id))}
                   <tr class="border-b border-[var(--color-border-soft)] transition hover:bg-[var(--color-purple-mist)]">
                     <td class="px-4 py-3 text-xs tabular text-[var(--color-muted)]">
                       <p class="font-semibold text-[var(--color-text)]">#{m.id}</p>
@@ -1485,7 +1485,7 @@
                   </thead>
                   <tbody>
                     {#each stockLocations as loc (loc.id)}
-                      {@const wh = warehouses.find((w) => w.id === loc.warehouse_id)}
+                      {const wh = $derived(warehouses.find((w) => w.id === loc.warehouse_id))}
                       <tr class="border-b border-[var(--color-border-soft)] transition hover:bg-[var(--color-purple-mist)]">
                         <td class="px-4 py-3">
                           <p class="font-medium text-[var(--color-text)]">{loc.name}</p>

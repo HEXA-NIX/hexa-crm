@@ -37,10 +37,8 @@
 
   function portal(node: HTMLElement) {
     document.body.appendChild(node);
-    return {
-      destroy() {
-        node.remove();
-      },
+    return () => {
+      node.remove();
     };
   }
 
@@ -57,7 +55,7 @@
 <svelte:window onkeydown={open ? onKey : undefined} />
 
 {#if open}
-  <div use:portal class="modal-portal fixed inset-0 z-[9999] flex items-center justify-center overflow-hidden p-3 sm:p-4 md:p-6">
+  <div {@attach portal} class="modal-portal fixed inset-0 z-[9999] flex items-center justify-center overflow-hidden p-3 sm:p-4 md:p-6">
     <button
       class="absolute inset-0 bg-black/75 backdrop-blur-md"
       aria-label="Cerrar"

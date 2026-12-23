@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { page } from "$app/stores";
+  import { page } from "$app/state";
 
   type KindOption = { value: string; label: string };
   type Company = { id: number; name: string; logo_data_url?: string };
@@ -25,7 +25,7 @@
   let { data: pageMeta }: { data: { public_url: string } } = $props();
 
   function token() {
-    return encodeURIComponent($page.params.token ?? "");
+    return encodeURIComponent(page.params.token ?? "");
   }
 
   function formatExpiry(value: string) {
@@ -83,7 +83,7 @@
   <meta property="og:title" content="Revisar documento en Hexa" />
   <meta property="og:description" content="Confirma el tipo de documento para completar su registro." />
   <meta property="og:type" content="website" />
-  <meta property="og:url" content={`${pageMeta.public_url}/recibir/${$page.params.token}`} />
+  <meta property="og:url" content={`${pageMeta.public_url}/recibir/${page.params.token}`} />
   <!-- PNG keeps previews compatible with WhatsApp clients that ignore SVG OG images. -->
   <meta property="og:image" content={`${pageMeta.public_url}/logo-mark.png`} />
 </svelte:head>
@@ -132,13 +132,13 @@
       {#if data.companies.length > 1}
         <fieldset class="upload-fieldset"><legend>Empresa</legend><div class="upload-options upload-company-options">
           {#each data.companies as company}
-            <label class:selected={companyId === company.id}><input type="radio" name="company" value={company.id} bind:group={companyId} /> <span>{company.name}</span></label>
+            <label class={companyId === company.id ? "selected" : undefined}><input type="radio" name="company" value={company.id} bind:group={companyId} /> <span>{company.name}</span></label>
           {/each}
         </div></fieldset>
       {/if}
       <fieldset class="upload-fieldset"><legend>¿Qué has enviado?</legend><div class="upload-options">
         {#each data.kind_options as option}
-          <label class:selected={kind === option.value}><input type="radio" name="kind" value={option.value} bind:group={kind} /> <span>{option.label}</span></label>
+          <label class={kind === option.value ? "selected" : undefined}><input type="radio" name="kind" value={option.value} bind:group={kind} /> <span>{option.label}</span></label>
         {/each}
       </div></fieldset>
       <p class="upload-expiry">{formatExpiry(data.expires_at)} · Solo se puede usar una vez</p>

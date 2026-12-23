@@ -311,13 +311,13 @@
   </div>
 {:else if stats}
   {#if groupSummary.length > 1}
-    {@const groupIssued = groupSummary.reduce((sum, company) => sum + company.issued_total_cents + company.grant_income_cents + company.investment_income_cents + company.loan_income_cents, 0)}
-    {@const groupInvestment = groupSummary.reduce((sum, company) => sum + company.investment_income_cents, 0)}
-    {@const groupLoans = groupSummary.reduce((sum, company) => sum + company.loan_income_cents, 0)}
-    {@const groupPending = groupSummary.reduce((sum, company) => sum + company.issued_pending_cents, 0)}
-    {@const groupReceived = groupSummary.reduce((sum, company) => sum + company.issued_paid_cents + company.grant_income_cents + company.investment_income_cents + company.loan_income_cents, 0)}
-    {@const groupSpent = groupSummary.reduce((sum, company) => sum + company.cash_expense_cents, 0)}
-    {@const groupAvailable = groupReceived - groupSpent}
+    {const groupIssued = $derived(groupSummary.reduce((sum, company) => sum + company.issued_total_cents + company.grant_income_cents + company.investment_income_cents + company.loan_income_cents, 0))}
+    {const groupInvestment = $derived(groupSummary.reduce((sum, company) => sum + company.investment_income_cents, 0))}
+    {const groupLoans = $derived(groupSummary.reduce((sum, company) => sum + company.loan_income_cents, 0))}
+    {const groupPending = $derived(groupSummary.reduce((sum, company) => sum + company.issued_pending_cents, 0))}
+    {const groupReceived = $derived(groupSummary.reduce((sum, company) => sum + company.issued_paid_cents + company.grant_income_cents + company.investment_income_cents + company.loan_income_cents, 0))}
+    {const groupSpent = $derived(groupSummary.reduce((sum, company) => sum + company.cash_expense_cents, 0))}
+    {const groupAvailable = $derived(groupReceived - groupSpent)}
     <Card class="mb-5 border border-purple-400/20 bg-purple-500/[0.04]" lift={false}>
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div>
@@ -338,7 +338,7 @@
       <div class="mt-4 overflow-x-auto">
         <table class="w-full min-w-[620px] text-left text-xs">
           <thead><tr class="border-b border-[var(--color-border)] text-[var(--color-muted-dim)]"><th class="pb-2 font-medium">Empresa</th><th class="pb-2 text-right font-medium">Facturado</th><th class="pb-2 text-right font-medium">Subvenciones</th><th class="pb-2 text-right font-medium">Inversión</th><th class="pb-2 text-right font-medium">Préstamos</th><th class="pb-2 text-right font-medium">Ingresos</th><th class="pb-2 text-right font-medium">Pendiente</th><th class="pb-2 text-right font-medium">Recibido</th><th class="pb-2 text-right font-medium">Gastado</th><th class="pb-2 text-right font-medium">Disponible</th></tr></thead>
-          <tbody>{#each groupSummary as company}{@const companyReceived=company.issued_paid_cents+company.grant_income_cents+company.investment_income_cents+company.loan_income_cents}{@const companyAvailable=companyReceived-company.cash_expense_cents}<tr class="border-b border-white/[0.04] last:border-0"><td class="py-2.5"><span class="font-medium text-[var(--color-text)]">{company.trade_name}</span><span class="ml-2 text-[10px] uppercase tracking-wider text-[var(--color-muted-dim)]">{company.code}</span></td><td class="py-2.5 text-right tabular">{formatEUR(company.issued_total_cents)}</td><td class="py-2.5 text-right tabular text-purple-200">{formatEUR(company.grant_income_cents)}</td><td class="py-2.5 text-right tabular text-purple-200">{formatEUR(company.investment_income_cents)}</td><td class="py-2.5 text-right tabular text-cyan-200">{formatEUR(company.loan_income_cents)}</td><td class="py-2.5 text-right tabular text-emerald-300">{formatEUR(company.issued_total_cents + company.grant_income_cents + company.investment_income_cents + company.loan_income_cents)}</td><td class="py-2.5 text-right tabular text-amber-200">{formatEUR(company.issued_pending_cents)}</td><td class="py-2.5 text-right tabular">{formatEUR(companyReceived)}</td><td class="py-2.5 text-right tabular text-rose-200">{formatEUR(company.cash_expense_cents)}</td><td class={`py-2.5 text-right font-semibold tabular ${companyAvailable < 0 ? "text-rose-300" : "text-emerald-300"}`}>{formatEUR(companyAvailable)}</td></tr>{/each}</tbody>
+          <tbody>{#each groupSummary as company}{const companyReceived=$derived(company.issued_paid_cents+company.grant_income_cents+company.investment_income_cents+company.loan_income_cents)}{const companyAvailable=$derived(companyReceived-company.cash_expense_cents)}<tr class="border-b border-white/[0.04] last:border-0"><td class="py-2.5"><span class="font-medium text-[var(--color-text)]">{company.trade_name}</span><span class="ml-2 text-[10px] uppercase tracking-wider text-[var(--color-muted-dim)]">{company.code}</span></td><td class="py-2.5 text-right tabular">{formatEUR(company.issued_total_cents)}</td><td class="py-2.5 text-right tabular text-purple-200">{formatEUR(company.grant_income_cents)}</td><td class="py-2.5 text-right tabular text-purple-200">{formatEUR(company.investment_income_cents)}</td><td class="py-2.5 text-right tabular text-cyan-200">{formatEUR(company.loan_income_cents)}</td><td class="py-2.5 text-right tabular text-emerald-300">{formatEUR(company.issued_total_cents + company.grant_income_cents + company.investment_income_cents + company.loan_income_cents)}</td><td class="py-2.5 text-right tabular text-amber-200">{formatEUR(company.issued_pending_cents)}</td><td class="py-2.5 text-right tabular">{formatEUR(companyReceived)}</td><td class="py-2.5 text-right tabular text-rose-200">{formatEUR(company.cash_expense_cents)}</td><td class={`py-2.5 text-right font-semibold tabular ${companyAvailable < 0 ? "text-rose-300" : "text-emerald-300"}`}>{formatEUR(companyAvailable)}</td></tr>{/each}</tbody>
         </table>
       </div>
     </Card>
@@ -539,7 +539,7 @@
           {:else}
             <div class="space-y-2">
               {#each recentDevProjects as project (project.id)}
-                {@const progress = projectProgress(project.id)}
+                {const progress = $derived(projectProgress(project.id))}
                 <a href="/proyectos/{project.uid}" class="block rounded-xl border border-[var(--color-border)] bg-black/20 p-3 transition hover:border-purple-400/35 hover:bg-purple-500/10">
                   <div class="flex items-start justify-between gap-3">
                     <div class="flex min-w-0 items-center gap-2.5">
@@ -679,7 +679,7 @@
       <div><h2 class="section-label !normal-case !tracking-wide !text-sm">Finanzas</h2><p class="mt-1 text-xs text-[var(--color-muted-dim)]">Últimos 30 días · ventas y movimientos de caja</p></div>
       <a href="/caja" class="text-xs text-radiant hover:underline">Ver caja →</a>
     </div>
-    <div class="mt-4 grid gap-4 sm:grid-cols-3"><div><p class="text-xs text-[var(--color-muted)]">Ingresos</p><p class="mt-1 text-2xl font-semibold text-emerald-300">{formatEUR(finance30d.income)}</p></div><div><p class="text-xs text-[var(--color-muted)]">Gastos</p><p class="mt-1 text-2xl font-semibold text-rose-300">{formatEUR(finance30d.expenses)}</p></div><div><p class="text-xs text-[var(--color-muted)]">Beneficio operativo</p><p class="mt-1 text-2xl font-semibold" class:text-emerald-300={finance30d.profit >= 0} class:text-rose-300={finance30d.profit < 0}>{formatEUR(finance30d.profit, { signed: true })}</p></div></div>
+    <div class="mt-4 grid gap-4 sm:grid-cols-3"><div><p class="text-xs text-[var(--color-muted)]">Ingresos</p><p class="mt-1 text-2xl font-semibold text-emerald-300">{formatEUR(finance30d.income)}</p></div><div><p class="text-xs text-[var(--color-muted)]">Gastos</p><p class="mt-1 text-2xl font-semibold text-rose-300">{formatEUR(finance30d.expenses)}</p></div><div><p class="text-xs text-[var(--color-muted)]">Beneficio operativo</p><p class={["mt-1 text-2xl font-semibold", finance30d.profit >= 0 ? "text-emerald-300" : "text-rose-300"]}>{formatEUR(finance30d.profit, { signed: true })}</p></div></div>
   </Card>
 
   <div class="pulse-story mt-4 grid gap-4 lg:grid-cols-3" data-dashboard-health>
@@ -706,7 +706,7 @@
       {#if health.alerts.length}
         <ul class="space-y-2">
           {#each health.alerts as alert (alert.id)}
-            {@const taskId = alertTasks[alert.id]}
+            {const taskId = $derived(alertTasks[alert.id])}
             <li class="rounded-lg border border-[var(--color-border)] bg-black/20 p-2.5 transition hover:border-purple-400/35">
               <div class="flex items-center justify-between gap-2">
                 <a href={alert.href} class="block flex-1 min-w-0">
@@ -765,11 +765,11 @@
       {:else}
         <ul class="space-y-2">
           {#each stats.low_stock as p}
-            {@const cover = estimateDaysOfCover({
+            {const cover = $derived(estimateDaysOfCover({
               stock: p.stock,
               qtySoldInHorizon: sold14d[p.id] ?? 0,
               horizonDays: 14,
-            })}
+            }))}
             <li>
               <a
                 href="/inventario?reponer=1"

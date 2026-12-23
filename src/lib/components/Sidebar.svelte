@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { page } from "$app/stores";
+  import { page } from "$app/state";
   import { sidebarCollapsed } from "$lib/stores/ui";
   import Logo from "$lib/components/Logo.svelte";
   import { PRODUCT_DISPLAY_NAME, PRODUCT_TAGLINE } from "$lib/product";
@@ -116,7 +116,7 @@
   }
 
   $effect(() => {
-    const path = $page.url.pathname;
+    const path = page.url.pathname;
     salesMenuOpen = ["/ventas", "/facturas", "/presupuestos", "/servicios"].some((prefix) => path.startsWith(prefix));
   });
 
@@ -156,7 +156,7 @@
 
     <nav class="space-y-0.5" aria-label="Navegación principal">
       {#each navigationGroups as group, groupIndex}
-        <section class:mt-4={groupIndex > 0} aria-label={group.label}>
+        <section class={groupIndex > 0 ? "mt-4" : undefined} aria-label={group.label}>
           {#if !collapsed}
             <p class="section-label mb-2 px-2">{group.label}</p>
           {/if}
@@ -168,14 +168,14 @@
                 onclick={(event) => { if (link.label === "Ventas") toggleSalesMenu(event); else nav(); }}
                 class="flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm transition-all duration-200 {link.label === 'Ventas' ? 'sidebar-sales-trigger' : ''} {group.label === 'VENTAS' && link.label !== 'Ventas' ? 'ml-7 pl-3 text-[var(--color-muted)]' : ''} {active(
                   link.href,
-                  $page.url.pathname + $page.url.search
+                  page.url.pathname + page.url.search
                 )
                   ? 'nav-active'
                   : 'text-[var(--color-muted)] hover:bg-purple-500/[0.08] hover:text-[var(--color-purple-bright)]'}"
                 title={link.label}
               >
                 {#if link.icon}<span
-                  class="sidebar-icon w-5 text-center text-base opacity-90 {active(link.href, $page.url.pathname + $page.url.search)
+                  class="sidebar-icon w-5 text-center text-base opacity-90 {active(link.href, page.url.pathname + page.url.search)
                     ? 'text-radiant'
                     : ''}"
                 >
@@ -196,7 +196,7 @@
                     { href: "/presupuestos", label: "Presupuestos" },
                     { href: "/servicios", label: "Servicios" },
                   ] as child}
-                    <a href={child.href} onclick={nav} aria-current={active(child.href, $page.url.pathname) ? "page" : undefined} class:nav-active={active(child.href, $page.url.pathname)}>{child.label}</a>
+                    <a href={child.href} onclick={nav} aria-current={active(child.href, page.url.pathname) ? "page" : undefined} class={active(child.href, page.url.pathname) ? "nav-active" : undefined}>{child.label}</a>
                   {/each}
                 </div>
               {/if}
