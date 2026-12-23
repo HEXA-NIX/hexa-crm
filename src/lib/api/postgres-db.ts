@@ -5121,7 +5121,7 @@ export const postgresApi = {
     const rows = await sql`
       DELETE FROM openai_oauth_states
       WHERE state = ${state}
-      RETURNING user_id, code_verifier, redirect_uri, client_id, ext_agent_host_id, expires_at
+      RETURNING user_id, code_verifier, nonce, redirect_uri, client_id, ext_agent_host_id, expires_at
     `;
     const stateRow = rows[0];
     if (!stateRow) return { ok: false, message: "Estado OAuth inválido o ya consumido", status: 400 };
@@ -5145,13 +5145,30 @@ export const postgresApi = {
       return { ok: false, message: "Falta HEXA_MASTER_ENCRYPTION_KEY en el servidor.", status: 503 };
     }
     try {
-      const issuedClientId = url.searchParams.get("client_id")?.trim() || String(stateRow.client_id);
+      const stateClientId = String(stateRow.client_id);
+      const callbackClientId = url.searchParams.get("client_id")?.trim() || "";
+      if (
+        stateClientId !== OPENAI_OAUTH_DYNAMIC_CLIENT_ID &&
+        callbackClientId &&
+        callbackClientId !== stateClientId
+      ) {
+        return {
+          ok: false,
+          message: "El client_id del callback OAuth no coincide con la sesión iniciada.",
+          status: 400,
+        };
+      }
+      const issuedClientId =
+        stateClientId === OPENAI_OAUTH_DYNAMIC_CLIENT_ID
+          ? callbackClientId || stateClientId
+          : stateClientId;
       const credential = await exchangeOpenAiCode({
         code,
         redirectUri: String(stateRow.redirect_uri),
         codeVerifier: String(stateRow.code_verifier),
         clientId: issuedClientId,
         clientSecret: process.env.OPENAI_OAUTH_CLIENT_SECRET,
+        expectedNonce: String(stateRow.nonce ?? ""),
       });
       const cipher = await encryptOAuthPayload(JSON.stringify(credential), masterKey);
       await sql`
@@ -5188,6 +5205,7 @@ export const postgresApi = {
         token: revokeTarget,
         clientId: oauth.client_id,
         clientSecret: process.env.OPENAI_OAUTH_CLIENT_SECRET,
+        tokenTypeHint: oauth.refresh_token ? "refresh_token" : "access_token",
       });
     }
     await sql`DELETE FROM openai_oauth_connections WHERE user_id = ${user.id}`;
@@ -5208,6 +5226,7 @@ export const postgresApi = {
       openaiOAuthAccessToken: oauth.access_token || null,
       openaiOAuthEmail: oauth.account_email || null,
       openaiOAuthConnected: oauth.connected && !oauth.error && Boolean(oauth.access_token),
+      openaiOAuthHasDirectPlanScope: oauth.has_direct_plan_scope,
       openaiOAuthError: oauth.error || null,
       openaiApiKey: process.env.OPENAI_API_KEY,
       openaiBaseUrl: settings.openai_base_url || process.env.OPENAI_BASE_URL || DEFAULT_OPENAI_BASE_URL,
@@ -5235,6 +5254,7 @@ export const postgresApi = {
       openaiOAuthAccessToken: oauth.access_token || null,
       openaiOAuthEmail: oauth.account_email || null,
       openaiOAuthConnected: oauth.connected && !oauth.error && Boolean(oauth.access_token),
+      openaiOAuthHasDirectPlanScope: oauth.has_direct_plan_scope,
       openaiOAuthError: oauth.error || null,
       openaiApiKey: process.env.OPENAI_API_KEY,
       openaiBaseUrl: settings.openai_base_url || process.env.OPENAI_BASE_URL || DEFAULT_OPENAI_BASE_URL,

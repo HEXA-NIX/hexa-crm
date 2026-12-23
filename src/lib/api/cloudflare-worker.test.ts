@@ -640,7 +640,7 @@ class FakeD1Database implements D1Database {
       });
       return { results: [], success: true, meta: { changes: 1 } };
     }
-    if (sql.startsWith("SELECT state, user_id, code_verifier, redirect_uri, client_id, ext_agent_host_id, expires_at FROM openai_oauth_states WHERE state = ?")) {
+    if (sql.startsWith("SELECT state, user_id, code_verifier, nonce, redirect_uri, client_id, ext_agent_host_id, expires_at FROM openai_oauth_states WHERE state = ?")) {
       const row = this.openaiOAuthStates.find((r) => r.state === String(params[0]));
       return { results: row ? [row] : [], success: true, meta: {} };
     }
@@ -1168,17 +1168,64 @@ describe("Cloudflare Worker D1 inventory & operator contract (Issue #89)", () =>
     const { authorization_url } = (await connectRes.json()) as { authorization_url: string };
     const authUrl = new URL(authorization_url);
     const state = authUrl.searchParams.get("state")!;
+    const nonce = authUrl.searchParams.get("nonce")!;
     expect(authUrl.searchParams.get("scope")).toContain("chatgpt.tokens.use.direct");
 
-    const idTokenPayload = Buffer.from(
-      JSON.stringify({ email: "socio@empresa.es", sub: "acct_1" }),
+    const rsaPair = await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"],
+    );
+    const rsaPubJwk = (await crypto.subtle.exportKey("jwk", rsaPair.publicKey)) as JsonWebKey & {
+      kid?: string;
+      use?: string;
+      alg?: string;
+    };
+    rsaPubJwk.kid = "cf-test-key";
+    rsaPubJwk.use = "sig";
+    rsaPubJwk.alg = "RS256";
+    const nowSec = Math.floor(Date.now() / 1000);
+    const headerB64 = Buffer.from(
+      JSON.stringify({ alg: "RS256", typ: "JWT", kid: "cf-test-key" }),
     ).toString("base64url");
-    const mockIdToken = `${Buffer.from('{"alg":"none"}').toString("base64url")}.${idTokenPayload}.sig`;
+    const idTokenPayload = Buffer.from(
+      JSON.stringify({
+        iss: "https://auth.openai.com",
+        aud: "oaiapp_test_crm",
+        email: "socio@empresa.es",
+        sub: "acct_1",
+        nonce,
+        iat: nowSec,
+        exp: nowSec + 300,
+      }),
+    ).toString("base64url");
+    const sigBytes = new Uint8Array(
+      await crypto.subtle.sign(
+        "RSASSA-PKCS1-v1_5",
+        rsaPair.privateKey,
+        new TextEncoder().encode(`${headerB64}.${idTokenPayload}`),
+      ),
+    );
+    const mockIdToken = `${headerB64}.${idTokenPayload}.${Buffer.from(sigBytes).toString("base64url")}`;
 
     const originalFetch = globalThis.fetch;
     try {
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const target = String(input);
+        if (target === "https://auth.openai.com/.well-known/openid-configuration") {
+          return Response.json({
+            issuer: "https://auth.openai.com",
+            jwks_uri: "https://auth.openai.com/.well-known/jwks.json",
+          });
+        }
+        if (target === "https://auth.openai.com/.well-known/jwks.json") {
+          return Response.json({ keys: [rsaPubJwk] });
+        }
         if (target === "https://auth.openai.com/api/accounts/oauth/token") {
           return Response.json({
             access_token: "chatgpt-oauth-secret-access",

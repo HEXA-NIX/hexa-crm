@@ -140,6 +140,7 @@ export function workerAiConfig(env: Env, settings: WorkerSettings, oauth: Loaded
     openaiOAuthAccessToken: oauth.access_token || null,
     openaiOAuthEmail: oauth.account_email || null,
     openaiOAuthConnected: oauth.connected && !oauth.error && Boolean(oauth.access_token),
+    openaiOAuthHasDirectPlanScope: oauth.has_direct_plan_scope,
     openaiOAuthError: oauth.error || null,
     openaiApiKey: env.OPENAI_API_KEY,
     openaiBaseUrl: settings.openai_base_url || env.OPENAI_BASE_URL || DEFAULT_OPENAI_BASE_URL,
@@ -279,13 +280,14 @@ async function openaiOAuthCallback(env: Env, url: URL): Promise<Response> {
   if (!state) return openaiOAuthPopupHtml(false, "Estado OAuth inválido", 400);
 
   const stateRow = await env.DB.prepare(
-    "SELECT state, user_id, code_verifier, redirect_uri, client_id, ext_agent_host_id, expires_at FROM openai_oauth_states WHERE state = ?",
+    "SELECT state, user_id, code_verifier, nonce, redirect_uri, client_id, ext_agent_host_id, expires_at FROM openai_oauth_states WHERE state = ?",
   )
     .bind(state)
     .first<{
       state: string;
       user_id: number;
       code_verifier: string;
+      nonce: string;
       redirect_uri: string;
       client_id: string;
       ext_agent_host_id: string;
@@ -323,13 +325,29 @@ async function openaiOAuthCallback(env: Env, url: URL): Promise<Response> {
   }
 
   try {
-    const issuedClientId = url.searchParams.get("client_id")?.trim() || stateRow.client_id;
+    const callbackClientId = url.searchParams.get("client_id")?.trim() || "";
+    if (
+      stateRow.client_id !== OPENAI_OAUTH_DYNAMIC_CLIENT_ID &&
+      callbackClientId &&
+      callbackClientId !== stateRow.client_id
+    ) {
+      return openaiOAuthPopupHtml(
+        false,
+        "El client_id del callback OAuth no coincide con la sesión iniciada.",
+        400,
+      );
+    }
+    const issuedClientId =
+      stateRow.client_id === OPENAI_OAUTH_DYNAMIC_CLIENT_ID
+        ? callbackClientId || stateRow.client_id
+        : stateRow.client_id;
     const credential = await exchangeOpenAiCode({
       code,
       redirectUri: stateRow.redirect_uri,
       codeVerifier: stateRow.code_verifier,
       clientId: issuedClientId,
       clientSecret: env.OPENAI_OAUTH_CLIENT_SECRET,
+      expectedNonce: stateRow.nonce,
     });
     const cipher = await encryptOAuthPayload(JSON.stringify(credential), masterKey);
     await env.DB.prepare(
@@ -377,6 +395,7 @@ async function openaiOAuthDisconnect(request: Request, env: Env): Promise<Respon
       token: revokeTarget,
       clientId: oauth.client_id,
       clientSecret: env.OPENAI_OAUTH_CLIENT_SECRET,
+      tokenTypeHint: oauth.refresh_token ? "refresh_token" : "access_token",
     });
   }
   await env.DB.prepare("DELETE FROM openai_oauth_connections WHERE user_id = ?").bind(user.id).run();
