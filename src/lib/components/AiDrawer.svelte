@@ -505,7 +505,7 @@
                   : 'mr-2 border border-[var(--color-border)] bg-black/30 text-[var(--color-text)] sm:mr-4'}"
               >
                 {#if m.role === "assistant"}
-                  {@const parsed = parseMessageContent(m.content)}
+                  {const parsed = $derived(parseMessageContent(m.content))}
                   {#if parsed.thinking}
                     <details class="mb-2 rounded-xl border border-purple-900/30 bg-purple-950/20 p-2 text-xs text-[var(--color-muted-dim)]" open>
                       <summary class="cursor-pointer font-semibold select-none text-[var(--color-muted)] hover:text-radiant-bright transition">

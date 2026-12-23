@@ -16,8 +16,13 @@ y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Changed
 
+- **Actualización mayor del stack frontend (#77, #84):** actualiza `@sveltejs/kit` a `3.7.0`, `@sveltejs/adapter-node` a `6.0.8`, `@sveltejs/adapter-static` a `4.0.2`, `@sveltejs/vite-plugin-svelte` a `7.4.0`, `vite` a `8.4.5`, `vitest` a `5.1.2`, `svelte` a `5.63.0`, `svelte-check` a `4.8.2`, `@types/node` a `26.6.12` y `typescript` a `6.0.3` (sin `--legacy-peer-deps` ni vulnerabilidades en `npm audit`). Migra el código de SvelteKit 2 a SvelteKit 3 (`$app/state`, `$app/env`, `$app/env/private` + `src/env.ts`, `GotoOptions` `replace`/`reset`, `vite.config.js`), limpia advertencias de runas/plantillas Svelte (`{@attach}`, `class={[...]}`, `{const ... = $derived(...)}`) y ajusta tipado `Uint8Array<ArrayBuffer>` para TypeScript 6.0.3.
 - **Migración `chrono` → `jiff` en `src-tauri` (#85):** sustituye `chrono` por `jiff 0.2` (`jiff 0.2.46`) en `db.rs`, `commands/reports.rs` y `commands/ai.rs` preservando timestamps RFC3339 UTC (compatibles con `+00:00` legado y `Z`) y aritmética segura de día calendario en cambios DST.
 - **Saneamiento `cargo audit` en `src-tauri/Cargo.lock` (#65, #83):** actualiza dependencias transitivas a versiones parcheadas/no-yanked (`webpki-roots 1.0.12` para `RUSTSEC-2026-0381`, `tokio 1.55.0` para `RUSTSEC-2026-0386`, `event-listener 5.4.2` para `RUSTSEC-2026-0221`, `async-executor 1.14.1`, `chacha20 0.10.2`, `pin-project-lite 0.2.19`, `serde* 1.0.230`) y acota `--ignore` únicamente a `RUSTSEC-2026-0370`/`0371`/`0372` (`unmaintained` transitivos sin parche en `zbus 5.18.0` / `tauri-plugin-opener 2.7.3`).
+
+### Security
+
+- **Protección CSRF/Origin sensible a rutas en SvelteKit 3 (#84):** delega la matriz CSRF en `src/hooks.server.ts` (`isSameOriginMutationAllowed`, `isStatelessApiPath`) con rechazo `403` estricto ante mutaciones cross-origin (JSON, `text/plain`, formularios, `Sec-Fetch-Site` distinto de `same-origin` y `Origin: null`) sobre rutas con cookies (`/api/storage/google-drive/*` y rutas no API), manteniendo abiertos los endpoints stateless Bearer/HMAC/token (`/api/rpc`, `/api/v1/*`, `/api/whatsapp/*`, `/api/ai/*`) para clientes Tauri (`tauri://localhost`), operadores remotos, MCP y webhooks GOWA, cubierto por `src/lib/security/csrf-origin.test.ts`.
 
 ---
 

@@ -81,7 +81,7 @@
 
 <Modal open={!!previewAttachment} title={previewAttachment?.name || "Documento original"} size="xl" onclose={() => (previewAttachment = null)}>
   {#if previewAttachment}
-    {@const source = previewAttachment.data_url || previewAttachment.href}
+    {const source = $derived(previewAttachment.data_url || previewAttachment.href)}
     {#if previewAttachment.mime_type.startsWith("image/") || source?.startsWith("data:image/")}
       <img src={source} alt="Documento original" class="mx-auto max-h-[72vh] max-w-full rounded-xl object-contain" />
     {:else if previewAttachment.mime_type === "application/pdf"}

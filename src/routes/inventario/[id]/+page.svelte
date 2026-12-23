@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { page } from "$app/stores";
+  import { page } from "$app/state";
   import ProductEditor from "$lib/components/ProductEditor.svelte";
 
-  const productId = $derived(Number($page.params.id));
+  const productId = $derived(Number(page.params.id));
 </script>
 
 {#if productId}

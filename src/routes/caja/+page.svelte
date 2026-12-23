@@ -1,7 +1,7 @@
 <script lang="ts">
   import { confirmDialog } from "$lib/stores/confirm-dialog";
   import { onMount } from "svelte";
-  import { page } from "$app/stores";
+  import { page } from "$app/state";
   import { api } from "$lib/api/client";
   import type { CashKind, CashMovement, Sale } from "$lib/types";
   import { formatEUR, parseEurosInput } from "$lib/money";
@@ -79,7 +79,7 @@
 
   onMount(async () => {
     await load();
-    if ($page.url.searchParams.get("nuevo") === "1") {
+    if (page.url.searchParams.get("nuevo") === "1") {
       open = true;
     }
   });
@@ -244,10 +244,12 @@
         <p class="text-[11px] uppercase tracking-wide text-[var(--color-muted-dim)]">Diferencia</p>
         {#if reconcilePreview}
           <p
-            class="mt-1 text-xl font-semibold tabular"
-            class:text-emerald-300={reconcilePreview.balanced}
-            class:text-amber-200={reconcilePreview.outcome === "sobrante"}
-            class:text-rose-300={reconcilePreview.outcome === "faltante"}
+            class={[
+              "mt-1 text-xl font-semibold tabular",
+              reconcilePreview.balanced && "text-emerald-300",
+              reconcilePreview.outcome === "sobrante" && "text-amber-200",
+              reconcilePreview.outcome === "faltante" && "text-rose-300",
+            ]}
             data-arqueo-diff
           >
             {formatEUR(reconcilePreview.difference_cents, { signed: true })}
