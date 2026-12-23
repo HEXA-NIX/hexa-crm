@@ -32,16 +32,23 @@ Prefijos de pre-release: `v0.2.0-beta.1`, `v0.2.0-rc.1`.
    - Mencionar migraciones (DB, localStorage, env vars).
 2. **Versión alineada** en `package.json`, lockfile raíz, `tauri.conf.json`, `Cargo.toml` (y MCP si aplica).
 3. **Tests verdes:** `npm test` (y `npm run check` si se tocó UI/types).
-4. **Build:** `npm run build` (adapter-node → `build/`).
-5. **Git**
+4. **Rust / Tauri (si se toca `src-tauri/` o antes de release desktop):**
+   - Toolchain Rust soportada: **`rustc >= 1.89`** (CI fija `1.96.0`) y **Tauri `2.13.x`** (`tauri-build 2.8.x`, `tauri-plugin-opener 2.7.x`, `rusqlite 0.44.x`, `jiff 0.2.x`).
+   - Reproducción local obligatoria:
+     ```bash
+     (cd src-tauri && cargo check --locked && cargo test --locked)
+     ```
+   - **Política `cargo audit` (job CI `rust-tauri`):** debe fallar ante **cualquier** advisory de **vulnerabilidad** (`cargo audit --deny warnings`). Solo se permiten exclusiones `--ignore <RUSTSEC-ID>` acotadas y con fecha de revisión documentada para avisos `unmaintained` estrictamente transitivos del árbol de Tauri cuando no exista reemplazo upstream; nunca se silencian vulnerabilidades.
+5. **Build:** `npm run build` (adapter-node → `build/`).
+6. **Git**
    - Commits en `feat/*` o directamente integrados en `dev` según flujo del equipo.
    - Tag anotado: `git tag -a vX.Y.Z -m "hexa-crm X.Y.Z"`.
    - Push de rama + tag (`git push origin dev --tags` o tag suelto).
-6. **GitHub Release**
+7. **GitHub Release**
    - Crear release desde el tag (no draft si el checker de updates debe verla).
    - Pegar el cuerpo desde CHANGELOG (sección de esa versión).
    - Adjuntar assets (tarball servidor y/o instaladores) + checksums si hay binarios.
-7. **Despliegue Incus** (si aplica entorno `voura`)
+8. **Despliegue Incus** (si aplica entorno `voura`)
    - Ver sección siguiente; anotar host/commit en las notas internas del ciclo o en el cuerpo de la release.
 
 ## Qué documentar (y qué no)

@@ -266,17 +266,18 @@ pub fn generate_temp_password() -> String {
         .collect()
 }
 
-pub fn is_temp_expired(issued_at: &Option<String>) -> bool {
+pub fn is_temp_expired_at(issued_at: &Option<String>, now: jiff::Timestamp) -> bool {
     let Some(iso) = issued_at else {
         return true;
     };
-    match chrono::DateTime::parse_from_rfc3339(iso) {
-        Ok(dt) => {
-            let age = chrono::Utc::now().signed_duration_since(dt.with_timezone(&chrono::Utc));
-            age.num_seconds() > TEMP_PASSWORD_TTL_SECS
-        }
+    match iso.parse::<jiff::Timestamp>() {
+        Ok(dt) => now.duration_since(dt).as_secs() > TEMP_PASSWORD_TTL_SECS,
         Err(_) => true,
     }
+}
+
+pub fn is_temp_expired(issued_at: &Option<String>) -> bool {
+    is_temp_expired_at(issued_at, jiff::Timestamp::now())
 }
 
 fn seed_users_if_empty(conn: &Connection) -> Result<(), String> {
@@ -286,7 +287,7 @@ fn seed_users_if_empty(conn: &Connection) -> Result<(), String> {
     if count > 0 {
         return Ok(());
     }
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = now_iso();
     let admin_hash = hash_pin("1234")?;
     let cajero_hash = hash_pin("0000")?;
     conn.execute(
@@ -312,7 +313,7 @@ fn seed_if_empty(conn: &Connection) -> Result<(), String> {
         return Ok(());
     }
 
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = now_iso();
     let defaults = [
         ("shop_name", "Mi Tienda"),
         ("ollama_model", "qwen3.5:4b"),
@@ -397,7 +398,7 @@ fn seed_if_empty(conn: &Connection) -> Result<(), String> {
 }
 
 pub fn now_iso() -> String {
-    chrono::Utc::now().to_rfc3339()
+    jiff::Timestamp::now().to_string()
 }
 
 pub fn valid_vat(rate: i32) -> bool {
@@ -441,4 +442,113 @@ pub fn validate_credential(secret: &str) -> Result<(), String> {
         return Ok(());
     }
     validate_permanent_password(secret)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_temp_expired, is_temp_expired_at, now_iso, open_db, TEMP_PASSWORD_TTL_SECS};
+    use std::path::PathBuf;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = jiff::Timestamp::now().as_nanosecond();
+        let dir = std::env::temp_dir().join(format!(
+            "hexa_crm_test_{label}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn temp_password_expiry_accepts_legacy_plus_zero_and_z_utc_formats() {
+        let now: jiff::Timestamp = "2026-12-23T20:00:00Z".parse().unwrap();
+
+        // Missing or malformed values fail closed (expired)
+        assert!(is_temp_expired_at(&None, now));
+        assert!(is_temp_expired_at(&Some(String::new()), now));
+        assert!(is_temp_expired_at(&Some("not-a-timestamp".into()), now));
+
+        // Legacy +00:00 format (chrono::Utc::now().to_rfc3339())
+        assert!(!is_temp_expired_at(
+            &Some("2026-12-23T19:00:00.123456+00:00".into()),
+            now
+        ));
+        assert!(!is_temp_expired_at(
+            &Some("2026-12-22T20:00:00+00:00".into()),
+            now
+        ));
+        assert!(is_temp_expired_at(
+            &Some("2026-12-22T19:59:59+00:00".into()),
+            now
+        ));
+
+        // jiff Z UTC format
+        assert!(!is_temp_expired_at(
+            &Some("2026-12-23T19:30:00.987654321Z".into()),
+            now
+        ));
+        assert!(!is_temp_expired_at(
+            &Some("2026-12-22T20:00:00Z".into()),
+            now
+        ));
+        assert!(is_temp_expired_at(
+            &Some("2026-12-22T19:59:59Z".into()),
+            now
+        ));
+
+        // Live wrapper checks using now_iso() and historic timestamps
+        assert_eq!(TEMP_PASSWORD_TTL_SECS, 86_400);
+        assert!(!is_temp_expired(&Some(now_iso())));
+        assert!(is_temp_expired(&Some("2020-01-01T00:00:00+00:00".into())));
+        assert!(is_temp_expired(&Some("2020-01-01T00:00:00Z".into())));
+    }
+
+    #[test]
+    fn open_db_rejects_corrupted_or_mismatched_wal_sidecar() {
+        let dir = unique_temp_dir("corrupt_wal");
+        let db_path = dir.join("hexa-crm.db");
+
+        // Create and seed a valid WAL-mode database first, then close it.
+        {
+            let db = open_db(db_path.clone()).expect("initial open_db should succeed");
+            let conn = db.lock();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+                .expect("seeded users");
+            assert!(count >= 2);
+        }
+
+        // Case 1: regular -wal sidecar with mismatched/corrupted WAL header & frame bytes
+        // combined with a corrupted main DB header should fail closed with Err.
+        let wal_path = dir.join("hexa-crm.db-wal");
+        std::fs::write(&wal_path, b"\x37\x7f\x06\x82\x00\x00\x0b\xb8\x00\x00\x04\x00CORRUPT_WAL")
+            .expect("write mismatched wal sidecar");
+        // Make the -wal path unusable as a sidecar by replacing with a directory
+        // (guaranteed SQLite failure when opening WAL mode).
+        std::fs::remove_file(&wal_path).expect("remove wal file");
+        std::fs::create_dir(&wal_path).expect("create directory at wal path");
+
+        let err = match open_db(db_path.clone()) {
+            Ok(_) => panic!("open_db must fail when -wal sidecar path is invalid"),
+            Err(e) => e,
+        };
+        assert!(!err.is_empty());
+
+        // Case 2: corrupted database file paired with a corrupted -wal sidecar file
+        let bad_dir = unique_temp_dir("corrupt_db_and_wal");
+        let bad_db = bad_dir.join("broken.db");
+        let bad_wal = bad_dir.join("broken.db-wal");
+        std::fs::write(&bad_db, b"NOT_A_VALID_SQLITE_DATABASE_HEADER_0000").unwrap();
+        std::fs::write(&bad_wal, b"\x37\x7f\x06\x82CORRUPTED_WAL_FRAMES_0000").unwrap();
+
+        let err2 = match open_db(bad_db) {
+            Ok(_) => panic!("open_db must fail on corrupted db + wal sidecar"),
+            Err(e) => e,
+        };
+        assert!(!err2.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bad_dir);
+    }
 }

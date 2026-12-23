@@ -9,6 +9,15 @@ y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+### Added
+
+- **Job CI `rust-tauri` (#65):** añade validación automática en `.github/workflows/ci.yml` con Rust `1.96.0`, dependencias WebKitGTK/Tauri en Linux, `cargo check --locked`, `cargo test --locked` y `cargo audit --deny warnings` cuando cambia `src-tauri/**` o en `push`/`workflow_dispatch`, junto con su documentación en `docs/RELEASES.md` y `docs/TAURI_PARITY.md`.
+- **Tests de seguridad y regresión Rust/Dev-server (#83, #85, #93, #110):** añade pruebas unitarias en `src-tauri` para expiración de contraseñas temporales (`+00:00` y `Z`), rechazo de sidecar `-wal`/DB corrupto en `db::open_db`, cálculo de fechas locales/DST con `jiff::Zoned` y deserialización `serde_json` con anidamiento profundo, payloads malformados y claves no-ASCII; amplía `src/lib/security/dev-server-config.test.ts` a todos los scripts de `package.json` y `.github/workflows/*.yml`.
+
+### Changed
+
+- **Migración `chrono` → `jiff` en `src-tauri` (#85):** sustituye `chrono` por `jiff 0.2` (`jiff 0.2.46`) en `db.rs`, `commands/reports.rs` y `commands/ai.rs` preservando timestamps RFC3339 UTC (compatibles con `+00:00` legado y `Z`) y aritmética segura de día calendario en cambios DST.
+
 ---
 
 ## [0.5.1] — 2026-12-23

@@ -38,6 +38,17 @@ pub fn ollama_health(db: State<'_, Db>, token: Option<String>) -> Result<OllamaH
     }
 }
 
+fn local_date_context(now: &jiff::Zoned) -> Result<(String, String, String), String> {
+    let today = now.strftime("%Y-%m-%d").to_string();
+    let yesterday = now
+        .yesterday()
+        .map_err(|e| e.to_string())?
+        .strftime("%Y-%m-%d")
+        .to_string();
+    let month = now.strftime("%Y-%m").to_string();
+    Ok((today, yesterday, month))
+}
+
 #[tauri::command]
 pub fn ai_chat(
     db: State<'_, Db>,
@@ -48,11 +59,8 @@ pub fn ai_chat(
     require_session(&conn, &token)?;
     let settings = settings_from_conn(&conn);
 
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let yesterday = (chrono::Local::now() - chrono::Duration::days(1))
-        .format("%Y-%m-%d")
-        .to_string();
-    let month = chrono::Local::now().format("%Y-%m").to_string();
+    let now = jiff::Zoned::now();
+    let (today, yesterday, month) = local_date_context(&now)?;
 
     // Only completed sales count toward business totals (cancelled tickets excluded).
     let sales_today: i64 = conn
@@ -260,4 +268,53 @@ fn extract_ollama_reply(data: &Value) -> String {
         return "El modelo solo generó razonamiento interno sin respuesta final. Prueba de nuevo o cambia de modelo en Ajustes.".into();
     }
     "Sin respuesta del modelo.".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_date_context;
+
+    #[test]
+    fn computes_yesterday_calendar_day_across_dst_and_month_boundaries() {
+        // Spring-forward in Europe/Madrid (2026-03-29 had 23 hours; 24h subtraction from
+        // 2026-03-30 00:30+02:00 would skip 2026-03-29, whereas Zoned::yesterday preserves it).
+        let after_spring: jiff::Zoned = "2026-03-30T00:30:00+02:00[Europe/Madrid]"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            local_date_context(&after_spring).unwrap(),
+            (
+                "2026-03-30".to_string(),
+                "2026-03-29".to_string(),
+                "2026-03".to_string()
+            )
+        );
+
+        // Fall-back in Europe/Madrid (2026-10-25 had 25 hours; 24h subtraction from
+        // 2026-10-25 23:30+01:00 would stay on 2026-10-25, whereas Zoned::yesterday returns 2026-10-24).
+        let on_fall_back: jiff::Zoned = "2026-10-25T23:30:00+01:00[Europe/Madrid]"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            local_date_context(&on_fall_back).unwrap(),
+            (
+                "2026-10-25".to_string(),
+                "2026-10-24".to_string(),
+                "2026-10".to_string()
+            )
+        );
+
+        // Year boundary
+        let new_year: jiff::Zoned = "2026-01-01T00:15:00+01:00[Europe/Madrid]"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            local_date_context(&new_year).unwrap(),
+            (
+                "2026-01-01".to_string(),
+                "2025-12-31".to_string(),
+                "2026-01".to_string()
+            )
+        );
+    }
 }

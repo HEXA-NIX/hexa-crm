@@ -57,12 +57,19 @@ pub fn vat_summary(
     })
 }
 
+fn local_today_and_month(now: &jiff::Zoned) -> (String, String) {
+    (
+        now.strftime("%Y-%m-%d").to_string(),
+        now.strftime("%Y-%m").to_string(),
+    )
+}
+
 #[tauri::command]
 pub fn dashboard_stats(db: State<'_, Db>, token: Option<String>) -> Result<DashboardStats, String> {
     let conn = db.lock();
     require_session(&conn, &token)?;
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let month = chrono::Local::now().format("%Y-%m").to_string();
+    let now = jiff::Zoned::now();
+    let (today, month) = local_today_and_month(&now);
 
     let (sales_today_cents, sales_today_count): (i64, i64) = conn
         .query_row(
@@ -143,4 +150,28 @@ pub fn dashboard_stats(db: State<'_, Db>, token: Option<String>) -> Result<Dashb
         vat_month_cents,
         base_month_cents,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_today_and_month;
+
+    #[test]
+    fn formats_local_today_and_month_across_dst_transitions() {
+        let spring_forward: jiff::Zoned = "2026-03-29T03:15:00+02:00[Europe/Madrid]"
+            .parse()
+            .expect("valid zoned timestamp");
+        assert_eq!(
+            local_today_and_month(&spring_forward),
+            ("2026-03-29".to_string(), "2026-03".to_string())
+        );
+
+        let fall_back: jiff::Zoned = "2026-10-25T02:30:00+01:00[Europe/Madrid]"
+            .parse()
+            .expect("valid zoned timestamp");
+        assert_eq!(
+            local_today_and_month(&fall_back),
+            ("2026-10-25".to_string(), "2026-10".to_string())
+        );
+    }
 }
