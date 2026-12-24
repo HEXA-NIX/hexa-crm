@@ -402,7 +402,7 @@ function resolveAbortSignal(options?: AiCallOptions | AbortSignal): AbortSignal 
   return options instanceof AbortSignal ? options : options.signal;
 }
 
-function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+export function isAbortError(err: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) return true;
   return (
     err instanceof Error &&
@@ -410,7 +410,7 @@ function isAbortError(err: unknown, signal?: AbortSignal): boolean {
   );
 }
 
-async function fetchWithTimeout(
+export async function fetchWithTimeout(
   fetchImpl: typeof fetch,
   url: string,
   init: RequestInit,
@@ -924,7 +924,7 @@ export async function runAiChat(
   }
 }
 
-function buildNormalizedSseStream(
+export function buildNormalizedSseStream(
   body: ReadableStream<Uint8Array> | null,
   emitLine: (line: string, controller: ReadableStreamDefaultController<Uint8Array>, encoder: TextEncoder) => void,
   signal?: AbortSignal,

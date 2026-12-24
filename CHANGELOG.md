@@ -23,6 +23,10 @@ y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 - **Migración `chrono` → `jiff` en `src-tauri` (#85):** sustituye `chrono` por `jiff 0.2` (`jiff 0.2.46`) en `db.rs`, `commands/reports.rs` y `commands/ai.rs` preservando timestamps RFC3339 UTC (compatibles con `+00:00` legado y `Z`) y aritmética segura de día calendario en cambios DST.
 - **Saneamiento `cargo audit` en `src-tauri/Cargo.lock` (#65, #83):** actualiza dependencias transitivas a versiones parcheadas/no-yanked (`webpki-roots 1.0.12` para `RUSTSEC-2026-0381`, `tokio 1.55.0` para `RUSTSEC-2026-0386`, `event-listener 5.4.2` para `RUSTSEC-2026-0221`, `async-executor 1.14.1`, `chacha20 0.10.2`, `pin-project-lite 0.2.19`, `serde* 1.0.230`) y acota `--ignore` únicamente a `RUSTSEC-2026-0370`/`0371`/`0372` (`unmaintained` transitivos sin parche en `zbus 5.18.0` / `tauri-plugin-opener 2.7.3`).
 
+### Fixed
+
+- **Endurecimiento post-revisión Gate 2 (Cloudflare Worker + Node SSR/RPC):** añade validación CSRF same-origin (`Origin` / `Sec-Fetch-Site`) en las mutaciones con cookie `/api/storage/google-drive/*` del Worker, unifica el chequeo de pausa pública `OPENAI_OAUTH_PUBLIC_ENABLED` en `postgresApi.ai_chat` y `postgresApi.ollama_health` usando el origen de la petición, preserva `logo_data_url` en `login` de Cloudflare D1, propaga `request.signal` y corrige el doble cierre de `ReadableStream` en el flujo Ollama de `src/routes/api/ai/stream/+server.ts`, exige validación estricta de esquema de cursor (`invalid_cursor`) y rechaza `limit: null` (`invalid_limit`) en `workers/cloudflare/src/db.ts`, y pagina la búsqueda de usuarios de WhatsApp más allá de 100 usuarios por tenant.
+
 ### Security
 
 - **Endurecimiento completo OIDC/SIWC, CAS multi-isolate y pausa pública por defecto (#108):**
@@ -50,6 +54,10 @@ y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 - Actualiza Node en CI (`.github/workflows/ci.yml`) y en el workflow de release Cloudflare a v24 para ejecutar las suites de paridad D1 con `node:sqlite`.
 - Actualiza dependencias npm compatibles (`vite` a `6.4.6`, `dompurify` a `3.5.2`, `@sveltejs/kit` a `2.70.4`, `@sveltejs/adapter-node` a `5.5.8`, `@sveltejs/adapter-static` a `3.0.11`) logrando **0 vulnerabilidades** en `npm audit --omit=dev`.
 - Actualiza crates Rust/Tauri en `src-tauri/Cargo.lock`: `rustls 0.23.49`, `rustls-webpki 0.103.17`, `rustix 1.1.7`, `quinn-proto 0.11.19`, `quinn-udp 0.5.16`, `url 2.5.9`, `form_urlencoded 1.2.3`, `cookie 0.18.4`, `serde_json 1.0.157` y `libc 0.2.192`.
+
+### Fixed
+
+- **Endurecimiento post-revisión Gate 2 (Cloudflare Worker + Node SSR/RPC):** añade validación CSRF same-origin (`Origin` / `Sec-Fetch-Site`) en las mutaciones con cookie `/api/storage/google-drive/*` del Worker, unifica el chequeo de pausa pública `OPENAI_OAUTH_PUBLIC_ENABLED` en `postgresApi.ai_chat` y `postgresApi.ollama_health` usando el origen de la petición, preserva `logo_data_url` en `login` de Cloudflare D1, propaga `request.signal` y corrige el doble cierre de `ReadableStream` en el flujo Ollama de `src/routes/api/ai/stream/+server.ts`, exige validación estricta de esquema de cursor (`invalid_cursor`) y rechaza `limit: null` (`invalid_limit`) en `workers/cloudflare/src/db.ts`, y pagina la búsqueda de usuarios de WhatsApp más allá de 100 usuarios por tenant.
 
 ### Security
 
@@ -276,6 +284,10 @@ reorganización de Ajustes y actualizaciones vía GitHub Releases.
 ### Fixed
 - Integridad de totales/IVA/dashboard tras devoluciones parciales (browser-store y Postgres).
 - Carga cognitiva de Ajustes (ya no es un monobloque de todos los paneles).
+
+### Fixed
+
+- **Endurecimiento post-revisión Gate 2 (Cloudflare Worker + Node SSR/RPC):** añade validación CSRF same-origin (`Origin` / `Sec-Fetch-Site`) en las mutaciones con cookie `/api/storage/google-drive/*` del Worker, unifica el chequeo de pausa pública `OPENAI_OAUTH_PUBLIC_ENABLED` en `postgresApi.ai_chat` y `postgresApi.ollama_health` usando el origen de la petición, preserva `logo_data_url` en `login` de Cloudflare D1, propaga `request.signal` y corrige el doble cierre de `ReadableStream` en el flujo Ollama de `src/routes/api/ai/stream/+server.ts`, exige validación estricta de esquema de cursor (`invalid_cursor`) y rechaza `limit: null` (`invalid_limit`) en `workers/cloudflare/src/db.ts`, y pagina la búsqueda de usuarios de WhatsApp más allá de 100 usuarios por tenant.
 
 ### Security / ops
 - Identifier Tauri se mantiene `com.hexa.nixc` (no romper installs desktop).

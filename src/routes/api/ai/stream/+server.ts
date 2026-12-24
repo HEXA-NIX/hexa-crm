@@ -4,8 +4,11 @@ import { postgresApi } from "$lib/api/postgres-db";
 import { isOpenAiOAuthAllowedForOrigin } from "$lib/ai/openai-oauth";
 import {
   buildCrmSystemPrompt,
+  buildNormalizedSseStream,
   DEFAULT_OPENAI_BASE_URL,
   DEFAULT_OPENAI_MODEL,
+  fetchWithTimeout,
+  isAbortError,
   resolveAiTarget,
   streamAiChat,
   type AiProviderConfig,
@@ -53,6 +56,13 @@ export const POST: RequestHandler = async ({ request, url: requestUrl }) => {
   }
 
   try {
+    if (request.signal?.aborted) {
+      return new Response(JSON.stringify({ error: "Solicitud cancelada." }), {
+        status: 499,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
     const { messages } = (await request.json()) as { messages?: unknown };
     if (!Array.isArray(messages)) {
       return new Response(JSON.stringify({ error: "Mensajes inválidos" }), {
@@ -132,16 +142,22 @@ export const POST: RequestHandler = async ({ request, url: requestUrl }) => {
           parameters: tool.inputSchema ?? { type: "object", properties: {} },
         },
       }));
-      const plannerResponse = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...ollamaPayload,
-          stream: false,
-          messages: payloadMsgs,
-          tools: ollamaTools,
-        }),
-      });
+      const plannerResponse = await fetchWithTimeout(
+        fetch,
+        url,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...ollamaPayload,
+            stream: false,
+            messages: payloadMsgs,
+            tools: ollamaTools,
+          }),
+        },
+        45_000,
+        request.signal,
+      );
       if (!plannerResponse.ok) {
         return new Response(JSON.stringify({ error: `Error de Ollama al elegir herramienta: HTTP ${plannerResponse.status}` }), {
           status: 502,
@@ -190,6 +206,7 @@ export const POST: RequestHandler = async ({ request, url: requestUrl }) => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(ollamaPayload),
+      signal: request.signal,
     });
 
     if (!response.ok) {
@@ -201,66 +218,25 @@ export const POST: RequestHandler = async ({ request, url: requestUrl }) => {
     }
 
     // Configurar respuesta de Server-Sent Events (SSE)
-    const sseEncoder = new TextEncoder();
-    const stream = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        if (!response.body) {
-          controller.close();
-          return;
-        }
-
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-
+    const stream = buildNormalizedSseStream(
+      response.body,
+      (line, controller, sseEncoder) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
         try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split("\n");
-
-            // Conservar el fragmento incompleto al final
-            buffer = lines.pop() || "";
-
-            for (const line of lines) {
-              const trimmed = line.trim();
-              if (!trimmed) continue;
-              try {
-                const parsed = JSON.parse(trimmed);
-                const content = parsed.message?.content || "";
-
-                // Si hay pensamiento en el JSON (para modelos que admitan el campo thinking nativamente)
-                const thinking = parsed.message?.thinking || "";
-
-                const dataPayload = JSON.stringify({ content, thinking });
-                controller.enqueue(sseEncoder.encode(`data: ${dataPayload}\n\n`));
-              } catch {
-                // Si la línea no es JSON válido, ignorar
-              }
-            }
-          }
-
-          // Procesar el buffer final si contiene algo
-          buffer += decoder.decode();
-          if (buffer.trim()) {
-            try {
-              const parsed = JSON.parse(buffer.trim());
-              const content = parsed.message?.content || "";
-              const thinking = parsed.message?.thinking || "";
-              controller.enqueue(sseEncoder.encode(`data: ${JSON.stringify({ content, thinking })}\n\n`));
-            } catch {}
-          }
-        } catch (err) {
-          console.error("Error leyendo stream de Ollama:", err);
-          controller.error(err);
-          return;
-        } finally {
-          controller.close();
+          const parsed = JSON.parse(trimmed) as {
+            message?: { content?: string; thinking?: string };
+          };
+          const content = parsed.message?.content || "";
+          const thinking = parsed.message?.thinking || "";
+          const dataPayload = JSON.stringify({ content, thinking });
+          controller.enqueue(sseEncoder.encode(`data: ${dataPayload}\n\n`));
+        } catch {
+          // Si la línea no es JSON válido, ignorar
         }
       },
-    });
+      request.signal,
+    );
 
     return new Response(stream, {
       headers: {
@@ -271,6 +247,12 @@ export const POST: RequestHandler = async ({ request, url: requestUrl }) => {
     });
 
   } catch (error: any) {
+    if (isAbortError(error, request.signal)) {
+      return new Response(JSON.stringify({ error: "Solicitud cancelada." }), {
+        status: 499,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     console.error("Error en endpoint de streaming:", error);
     return new Response(JSON.stringify({ error: error.message || "Error interno de streaming" }), {
       status: 500,

@@ -3,11 +3,20 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { SUPPORTED_RPC_COMMANDS } from "../../../../workers/cloudflare/src/index";
 
-const { mockInitDb, mockAssertRpcAccess, mockReopenInvoicedBudget, mockReanalyzeExpenseDocument } = vi.hoisted(() => ({
+const {
+  mockInitDb,
+  mockAssertRpcAccess,
+  mockReopenInvoicedBudget,
+  mockReanalyzeExpenseDocument,
+  mockAiChat,
+  mockOllamaHealth,
+} = vi.hoisted(() => ({
   mockInitDb: vi.fn(),
   mockAssertRpcAccess: vi.fn(),
   mockReopenInvoicedBudget: vi.fn(),
   mockReanalyzeExpenseDocument: vi.fn(),
+  mockAiChat: vi.fn(),
+  mockOllamaHealth: vi.fn(),
 }));
 
 vi.mock("$lib/api/postgres-db", () => ({
@@ -16,6 +25,8 @@ vi.mock("$lib/api/postgres-db", () => ({
     assert_rpc_access: mockAssertRpcAccess,
     reopen_invoiced_budget: mockReopenInvoicedBudget,
     reanalyze_expense_document: mockReanalyzeExpenseDocument,
+    ai_chat: mockAiChat,
+    ollama_health: mockOllamaHealth,
   },
 }));
 
@@ -76,6 +87,44 @@ describe("POST /api/rpc", () => {
     expect(response.status).toBe(200);
     expect(mockReanalyzeExpenseDocument).toHaveBeenCalledWith(9, "test-token");
     expect(await response.json()).toEqual({ id: 9, title: "Factura OCR" });
+  });
+
+  it("forwards request origin to postgresApi.ai_chat and ollama_health", async () => {
+    mockInitDb.mockResolvedValue(undefined);
+    mockAssertRpcAccess.mockResolvedValue(undefined);
+    mockAiChat.mockResolvedValueOnce({ reply: "ok", model: "gpt-5.4-mini", offline: false });
+    mockOllamaHealth.mockResolvedValueOnce({ ok: false, models: [], provider: "openai_oauth", configured: false });
+
+    const chatRequest = new Request("https://crm.nix-0.com/api/rpc", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer test-token",
+      },
+      body: JSON.stringify({ cmd: "ai_chat", args: { messages: [{ role: "user", content: "Hola" }] } }),
+    });
+    const chatResponse = await POST({ request: chatRequest } as Parameters<typeof POST>[0]);
+    expect(chatResponse.status).toBe(200);
+    expect(mockAiChat).toHaveBeenCalledWith(
+      [{ role: "user", content: "Hola" }],
+      "test-token",
+      "https://crm.nix-0.com",
+    );
+
+    const healthRequest = new Request("http://127.0.0.1:4173/api/rpc", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer test-token",
+      },
+      body: JSON.stringify({ cmd: "ollama_health", args: {} }),
+    });
+    const healthResponse = await POST({
+      request: healthRequest,
+      url: new URL("http://127.0.0.1:4173/api/rpc"),
+    } as Parameters<typeof POST>[0]);
+    expect(healthResponse.status).toBe(200);
+    expect(mockOllamaHealth).toHaveBeenCalledWith("test-token", "http://127.0.0.1:4173");
   });
 
   it("covers every RPC command called by client.ts and has 100% parity with Cloudflare Worker SUPPORTED_RPC_COMMANDS", () => {

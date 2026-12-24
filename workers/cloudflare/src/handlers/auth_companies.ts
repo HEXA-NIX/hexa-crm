@@ -835,7 +835,8 @@ export async function handleAuthCompaniesRpc(ctx: RpcContext): Promise<Response 
         queryPagedById<CompanyRow>((afterId, limit) =>
           env.DB.prepare(
             `SELECT c.id, c.code, c.legal_name, c.trade_name, c.nif, c.kind, c.entity_type,
-                    c.address, c.postal_code, c.city, c.province, c.country, c.email, c.phone, c.active, c.created_at
+                    c.address, c.postal_code, c.city, c.province, c.country, c.email, c.phone,
+                    c.logo_data_url, c.active, c.created_at
              FROM companies c
              JOIN company_members m ON m.company_id = c.id
              WHERE m.user_id = ? AND c.active = 1 AND c.id > ?
@@ -908,8 +909,8 @@ export async function handleAuthCompaniesRpc(ctx: RpcContext): Promise<Response 
       if (!pageArgs.paginated) {
         return json(visible);
       }
-      const decoded = decodeCursor<{ id?: unknown }>(pageArgs.cursor);
-      const afterId = decoded && Number.isInteger(Number(decoded.id)) ? Number(decoded.id) : 0;
+      const decoded = decodeCursor(pageArgs.cursor, { id: "positive_int" });
+      const afterId = decoded ? decoded.id : 0;
       const filtered = afterId > 0 ? visible.filter((c) => c.id > afterId) : visible;
       const items = filtered.slice(0, pageArgs.limit);
       const hasMore = filtered.length > pageArgs.limit;
@@ -1195,8 +1196,8 @@ export async function handleAuthCompaniesRpc(ctx: RpcContext): Promise<Response 
         cursor: string | null,
         limit: number,
       ): Promise<PaginatedResult<AuthUser>> => {
-        const decoded = decodeCursor<{ id?: unknown }>(cursor);
-        const afterId = decoded && Number.isInteger(Number(decoded.id)) ? Number(decoded.id) : 0;
+        const decoded = decodeCursor(cursor, { id: "positive_int" });
+        const afterId = decoded ? decoded.id : 0;
         const rows = session.rawUser.is_master
           ? await env.DB.prepare(
               `SELECT id, username, display_name, phone, avatar_data_url, role, active, created_at,
@@ -1633,16 +1634,15 @@ export async function handleAuthCompaniesRpc(ctx: RpcContext): Promise<Response 
         cursor: string | null,
         limit: number,
       ): Promise<PaginatedResult<Employee>> => {
-        const decoded = decodeCursor<{ status?: unknown; last_name?: unknown; first_name?: unknown; id?: unknown }>(cursor);
+        const decoded = decodeCursor(cursor, {
+          status: "string",
+          last_name: "string",
+          first_name: "string",
+          id: "positive_int",
+        });
         const clauses = ["company_id = ?"];
         const params: unknown[] = [companyId];
-        if (
-          decoded &&
-          typeof decoded.status === "string" &&
-          typeof decoded.last_name === "string" &&
-          typeof decoded.first_name === "string" &&
-          Number.isInteger(Number(decoded.id))
-        ) {
+        if (decoded) {
           clauses.push(
             "(status > ? OR (status = ? AND (last_name > ? OR (last_name = ? AND (first_name > ? OR (first_name = ? AND id > ?))))))",
           );
@@ -1653,7 +1653,7 @@ export async function handleAuthCompaniesRpc(ctx: RpcContext): Promise<Response 
             decoded.last_name,
             decoded.first_name,
             decoded.first_name,
-            Number(decoded.id),
+            decoded.id,
           );
         }
         params.push(limit + 1);
@@ -1812,16 +1812,16 @@ export async function handleAuthCompaniesRpc(ctx: RpcContext): Promise<Response 
         cursor: string | null,
         limit: number,
       ): Promise<PaginatedResult<Payroll>> => {
-        const decoded = decodeCursor<{ period?: unknown; id?: unknown }>(cursor);
+        const decoded = decodeCursor(cursor, { period: "string", id: "positive_int" });
         const clauses = ["company_id = ?"];
         const params: unknown[] = [companyId];
         if (employeeId) {
           clauses.push("employee_id = ?");
           params.push(employeeId);
         }
-        if (decoded && typeof decoded.period === "string" && Number.isInteger(Number(decoded.id))) {
+        if (decoded) {
           clauses.push("(period < ? OR (period = ? AND id < ?))");
-          params.push(decoded.period, decoded.period, Number(decoded.id));
+          params.push(decoded.period, decoded.period, decoded.id);
         }
         params.push(limit + 1);
         const rows = await env.DB.prepare(

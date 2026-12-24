@@ -1111,7 +1111,7 @@ async function listProductsPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<Product & Record<string, unknown>>> {
-  const decoded = decodeCursor<{ name?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { name: "string", id: "positive_int" });
   const clauses = ["company_id = ?"];
   const params: unknown[] = [companyId];
   if (activeOnly) {
@@ -1122,9 +1122,9 @@ async function listProductsPage(
       "COALESCE(supply_status, 'not_applicable') NOT IN ('ordered', 'in_transit', 'negotiating', 'quality_hold')",
     );
   }
-  if (decoded && typeof decoded.name === "string" && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("(name COLLATE NOCASE > ? OR (name COLLATE NOCASE = ? AND id > ?))");
-    params.push(decoded.name, decoded.name, Number(decoded.id));
+    params.push(decoded.name, decoded.name, decoded.id);
   }
   params.push(limit + 1);
   const rows = await env.DB.prepare(
@@ -1150,12 +1150,12 @@ async function listSuppliersPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<Supplier>> {
-  const decoded = decodeCursor<{ name?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { name: "string", id: "positive_int" });
   const clauses = ["company_id = ?"];
   const params: unknown[] = [companyId];
-  if (decoded && typeof decoded.name === "string" && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("(name COLLATE NOCASE > ? OR (name COLLATE NOCASE = ? AND id > ?))");
-    params.push(decoded.name, decoded.name, Number(decoded.id));
+    params.push(decoded.name, decoded.name, decoded.id);
   }
   params.push(limit + 1);
   const rows = await env.DB.prepare(
@@ -1196,20 +1196,15 @@ async function listWarehousesPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<Warehouse>> {
-  const decoded = decodeCursor<{ is_default?: unknown; name?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { is_default: "int", name: "string", id: "positive_int" });
   const clauses = ["company_id = ?"];
   const params: unknown[] = [companyId];
-  if (
-    decoded &&
-    Number.isInteger(Number(decoded.is_default)) &&
-    typeof decoded.name === "string" &&
-    Number.isInteger(Number(decoded.id))
-  ) {
+  if (decoded) {
     clauses.push(
       "(is_default < ? OR (is_default = ? AND (name COLLATE NOCASE > ? OR (name COLLATE NOCASE = ? AND id > ?))))",
     );
-    const isDef = Number(decoded.is_default);
-    params.push(isDef, isDef, decoded.name, decoded.name, Number(decoded.id));
+    const isDef = decoded.is_default;
+    params.push(isDef, isDef, decoded.name, decoded.name, decoded.id);
   }
   params.push(limit + 1);
   const rows = await env.DB.prepare(
@@ -1255,24 +1250,19 @@ async function listStockLocationsPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<StockLocation & { is_default?: boolean }>> {
-  const decoded = decodeCursor<{ is_default?: unknown; name?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { is_default: "int", name: "string", id: "positive_int" });
   const clauses = ["company_id = ?"];
   const params: unknown[] = [companyId];
   if (warehouseId != null && Number.isInteger(warehouseId)) {
     clauses.push("warehouse_id = ?");
     params.push(warehouseId);
   }
-  if (
-    decoded &&
-    Number.isInteger(Number(decoded.is_default)) &&
-    typeof decoded.name === "string" &&
-    Number.isInteger(Number(decoded.id))
-  ) {
+  if (decoded) {
     clauses.push(
       "(is_default < ? OR (is_default = ? AND (name COLLATE NOCASE > ? OR (name COLLATE NOCASE = ? AND id > ?))))",
     );
-    const isDef = Number(decoded.is_default);
-    params.push(isDef, isDef, decoded.name, decoded.name, Number(decoded.id));
+    const isDef = decoded.is_default;
+    params.push(isDef, isDef, decoded.name, decoded.name, decoded.id);
   }
   params.push(limit + 1);
   const rows = await env.DB.prepare(
@@ -1320,7 +1310,7 @@ async function listStockBalancesPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<StockBalance & { blocked: number }>> {
-  const decoded = decodeCursor<{ product_id?: unknown; location_id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { product_id: "positive_int", location_id: "positive_int" });
   const productId = filters.product_id == null ? null : Number(filters.product_id);
   const locationId = filters.location_id == null ? null : Number(filters.location_id);
   const clauses = ["sb.company_id = ?"];
@@ -1333,13 +1323,9 @@ async function listStockBalancesPage(
     clauses.push("sb.location_id = ?");
     params.push(locationId);
   }
-  if (
-    decoded &&
-    Number.isInteger(Number(decoded.product_id)) &&
-    Number.isInteger(Number(decoded.location_id))
-  ) {
+  if (decoded) {
     clauses.push("(sb.product_id > ? OR (sb.product_id = ? AND sb.location_id > ?))");
-    params.push(Number(decoded.product_id), Number(decoded.product_id), Number(decoded.location_id));
+    params.push(decoded.product_id, decoded.product_id, decoded.location_id);
   }
   params.push(limit + 1);
   const rows = await env.DB.prepare(
@@ -1391,7 +1377,7 @@ async function listInventoryMovementsPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<InventoryMovement>> {
-  const decoded = decodeCursor<{ created_at?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { created_at: "string", id: "positive_int" });
   const productId = filters.product_id == null ? null : Number(filters.product_id);
   const locationId = filters.location_id == null ? null : Number(filters.location_id);
   const clauses = ["im.company_id = ?"];
@@ -1404,9 +1390,9 @@ async function listInventoryMovementsPage(
     clauses.push("(im.from_location_id = ? OR im.to_location_id = ?)");
     params.push(locationId, locationId);
   }
-  if (decoded && typeof decoded.created_at === "string" && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("(im.created_at < ? OR (im.created_at = ? AND im.id < ?))");
-    params.push(decoded.created_at, decoded.created_at, Number(decoded.id));
+    params.push(decoded.created_at, decoded.created_at, decoded.id);
   }
   params.push(limit + 1);
   const rows = await env.DB.prepare(
@@ -1439,12 +1425,12 @@ async function listCustomersPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<Customer>> {
-  const decoded = decodeCursor<{ name?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { name: "string", id: "positive_int" });
   const clauses = ["company_id = ?"];
   const params: unknown[] = [targetCompanyId];
-  if (decoded && typeof decoded.name === "string" && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("(name COLLATE NOCASE > ? OR (name COLLATE NOCASE = ? AND id > ?))");
-    params.push(decoded.name, decoded.name, Number(decoded.id));
+    params.push(decoded.name, decoded.name, decoded.id);
   }
   params.push(limit + 1);
   const rows = await env.DB.prepare(
@@ -1471,12 +1457,12 @@ async function listSalesPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<Sale>> {
-  const decoded = decodeCursor<{ sold_at?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { sold_at: "string", id: "positive_int" });
   const clauses = ["s.company_id = ?"];
   const params: unknown[] = [companyId];
-  if (decoded && typeof decoded.sold_at === "string" && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("(s.sold_at < ? OR (s.sold_at = ? AND s.id < ?))");
-    params.push(decoded.sold_at, decoded.sold_at, Number(decoded.id));
+    params.push(decoded.sold_at, decoded.sold_at, decoded.id);
   }
   params.push(limit + 1);
   const rows = await env.DB.prepare(
@@ -1522,12 +1508,12 @@ async function listCashMovementsPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<CashMovement & { sale_number?: string }>> {
-  const decoded = decodeCursor<{ occurred_at?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { occurred_at: "string", id: "positive_int" });
   const clauses = ["cm.company_id = ?"];
   const params: unknown[] = [companyId];
-  if (decoded && typeof decoded.occurred_at === "string" && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("(cm.occurred_at < ? OR (cm.occurred_at = ? AND cm.id < ?))");
-    params.push(decoded.occurred_at, decoded.occurred_at, Number(decoded.id));
+    params.push(decoded.occurred_at, decoded.occurred_at, decoded.id);
   }
   params.push(limit + 1);
   const rows = await env.DB.prepare(

@@ -129,12 +129,12 @@ async function operatorProductsPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<ReturnType<typeof mapProductRow>>> {
-  const decoded = decodeCursor<{ updated_at?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { updated_at: "string", id: "positive_int" });
   const clauses = ["company_id = ?"];
   const params: unknown[] = [companyId];
-  if (decoded && typeof decoded.updated_at === "string" && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("(updated_at < ? OR (updated_at = ? AND id < ?))");
-    params.push(decoded.updated_at, decoded.updated_at, Number(decoded.id));
+    params.push(decoded.updated_at, decoded.updated_at, decoded.id);
   }
   params.push(limit + 1);
   const rows = await env.DB.prepare(
@@ -210,12 +210,12 @@ async function operatorCustomersPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<Record<string, unknown>>> {
-  const decoded = decodeCursor<{ created_at?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { created_at: "string", id: "positive_int" });
   const clauses = ["company_id = ?"];
   const params: unknown[] = [companyId];
-  if (decoded && typeof decoded.created_at === "string" && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("(created_at < ? OR (created_at = ? AND id < ?))");
-    params.push(decoded.created_at, decoded.created_at, Number(decoded.id));
+    params.push(decoded.created_at, decoded.created_at, decoded.id);
   }
   params.push(limit + 1);
   const rows = await env.DB.prepare(
@@ -297,12 +297,12 @@ async function operatorSalesPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<Record<string, unknown>>> {
-  const decoded = decodeCursor<{ sold_at?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { sold_at: "string", id: "positive_int" });
   const clauses = ["s.company_id = ?"];
   const params: unknown[] = [companyId];
-  if (decoded && typeof decoded.sold_at === "string" && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("(s.sold_at < ? OR (s.sold_at = ? AND s.id < ?))");
-    params.push(decoded.sold_at, decoded.sold_at, Number(decoded.id));
+    params.push(decoded.sold_at, decoded.sold_at, decoded.id);
   }
   params.push(limit + 1);
   const rows = await env.DB.prepare(

@@ -876,12 +876,12 @@ async function listExpenseDocumentsPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<ExpenseDocument>> {
-  const decoded = decodeCursor<{ created_at?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { created_at: "string", id: "positive_int" });
   const clauses = ["company_id = ?"];
   const params: unknown[] = [companyId];
-  if (decoded && typeof decoded.created_at === "string" && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("(created_at < ? OR (created_at = ? AND id < ?))");
-    params.push(decoded.created_at, decoded.created_at, Number(decoded.id));
+    params.push(decoded.created_at, decoded.created_at, decoded.id);
   }
   params.push(limit + 1);
   const rows = await db
@@ -1078,12 +1078,12 @@ async function listExpensePaymentsPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<ExpensePayment>> {
-  const decoded = decodeCursor<{ paid_at?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { paid_at: "string", id: "positive_int" });
   const clauses = ["expense_id = ?", "company_id = ?"];
   const params: unknown[] = [expenseId, companyId];
-  if (decoded && typeof decoded.paid_at === "string" && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("(paid_at < ? OR (paid_at = ? AND id < ?))");
-    params.push(decoded.paid_at, decoded.paid_at, Number(decoded.id));
+    params.push(decoded.paid_at, decoded.paid_at, decoded.id);
   }
   params.push(limit + 1);
   const rows = await db
@@ -1189,12 +1189,12 @@ async function listInvoicesPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<Invoice>> {
-  const decoded = decodeCursor<{ issued_at?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { issued_at: "string", id: "positive_int" });
   const clauses = ["company_id = ?"];
   const params: unknown[] = [companyId];
-  if (decoded && typeof decoded.issued_at === "string" && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("(issued_at < ? OR (issued_at = ? AND id < ?))");
-    params.push(decoded.issued_at, decoded.issued_at, Number(decoded.id));
+    params.push(decoded.issued_at, decoded.issued_at, decoded.id);
   }
   params.push(limit + 1);
   const rows = await db
@@ -1750,12 +1750,12 @@ async function listInvoicePaymentsPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<InvoicePayment>> {
-  const decoded = decodeCursor<{ paid_at?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { paid_at: "string", id: "positive_int" });
   const clauses = ["invoice_id = ?", "company_id = ?"];
   const params: unknown[] = [invoiceId, companyId];
-  if (decoded && typeof decoded.paid_at === "string" && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("(paid_at < ? OR (paid_at = ? AND id < ?))");
-    params.push(decoded.paid_at, decoded.paid_at, Number(decoded.id));
+    params.push(decoded.paid_at, decoded.paid_at, decoded.id);
   }
   params.push(limit + 1);
   const rows = await db
@@ -1866,12 +1866,12 @@ async function listBudgetsPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<Budget>> {
-  const decoded = decodeCursor<{ operation_date?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { operation_date: "string", id: "positive_int" });
   const clauses = ["company_id = ?"];
   const params: unknown[] = [companyId];
-  if (decoded && typeof decoded.operation_date === "string" && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("(operation_date < ? OR (operation_date = ? AND id < ?))");
-    params.push(decoded.operation_date, decoded.operation_date, Number(decoded.id));
+    params.push(decoded.operation_date, decoded.operation_date, decoded.id);
   }
   params.push(limit + 1);
   const rows = await db
@@ -2415,12 +2415,12 @@ async function listVerifactuRecordsPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<VerifactuRecord>> {
-  const decoded = decodeCursor<{ id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { id: "positive_int" });
   const clauses = ["company_id = ?"];
   const params: unknown[] = [companyId];
-  if (decoded && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("id < ?");
-    params.push(Number(decoded.id));
+    params.push(decoded.id);
   }
   params.push(limit + 1);
   const rows = await db
