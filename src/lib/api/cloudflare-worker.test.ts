@@ -179,7 +179,7 @@ class FakeD1Database implements D1Database {
     return out;
   }
 
-  private async execute(rawQuery: string, params: unknown[]): Promise<D1Result<Row>> {
+  async execute(rawQuery: string, params: unknown[]): Promise<D1Result<Row>> {
     const sql = rawQuery.replace(/\s+/g, " ").trim();
     if (this.failOnQuery?.test(sql)) {
       throw new Error("D1 simulated query error");
@@ -219,7 +219,11 @@ class FakeD1Database implements D1Database {
     if (sql.includes("FROM companies c JOIN company_members m ON m.company_id = c.id WHERE m.user_id = ?") || sql.startsWith("SELECT c.* FROM companies c JOIN company_members m ON m.company_id=c.id WHERE m.user_id=?")) {
       const uid = Number(params[0]);
       const ids = new Set(this.companyMembers.filter((m) => m.user_id === uid).map((m) => m.company_id));
-      let rows = this.companies.filter((c) => ids.has(c.id) && c.active === 1).sort((a, b) => Number(a.id) - Number(b.id));
+      const includeLogo = sql.includes("c.logo_data_url") || sql.includes("SELECT c.*");
+      let rows = this.companies
+        .filter((c) => ids.has(c.id) && c.active === 1)
+        .sort((a, b) => Number(a.id) - Number(b.id))
+        .map((c) => (includeLogo ? c : { ...c, logo_data_url: undefined }));
       if (sql.includes("AND c.id > ?")) {
         const afterCid = Number(params[1]);
         const limit = Number(params[2]);
@@ -2289,6 +2293,304 @@ describe("Cloudflare Worker D1 inventory & operator contract (Issue #89)", () =>
       const res = await streamPromise;
       expect(capturedSignal?.aborted).toBe(true);
       expect(res.status).toBe(499);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("enforces same-origin CSRF on Google Drive cookie mutations while keeping stateless routes cross-origin capable", async () => {
+    const db = new FakeD1Database();
+    const env: Env = {
+      ...makeEnv(db),
+      GOOGLE_DRIVE_CLIENT_ID: "google-client-id",
+      GOOGLE_DRIVE_CLIENT_SECRET: "google-client-secret",
+    };
+
+    const gdriveEndpoints = [
+      "/api/storage/google-drive/connect",
+      "/api/storage/google-drive/disconnect",
+      "/api/storage/google-drive/test",
+      "/api/storage/google-drive/upload",
+    ];
+
+    for (const path of gdriveEndpoints) {
+      // Cross-site request must be rejected with 403
+      const crossSite = await worker.fetch(
+        new Request(`https://crm.nix-0.com${path}`, {
+          method: "POST",
+          headers: {
+            Origin: "https://evil.example",
+            "Sec-Fetch-Site": "cross-site",
+          },
+        }),
+        env,
+      );
+      expect(crossSite.status).toBe(403);
+
+      // Same-site subdomain must be rejected with 403
+      const sameSiteSubdomain = await worker.fetch(
+        new Request(`https://crm.nix-0.com${path}`, {
+          method: "POST",
+          headers: {
+            Origin: "https://sub.crm.nix-0.com",
+            "Sec-Fetch-Site": "same-site",
+          },
+        }),
+        env,
+      );
+      expect(sameSiteSubdomain.status).toBe(403);
+
+      // Opaque Origin: null must be rejected with 403
+      const nullOrigin = await worker.fetch(
+        new Request(`https://crm.nix-0.com${path}`, {
+          method: "POST",
+          headers: {
+            Origin: "null",
+          },
+        }),
+        env,
+      );
+      expect(nullOrigin.status).toBe(403);
+
+      // Missing both Origin and Sec-Fetch-Site: same-origin must be rejected with 403
+      const missingHeaders = await worker.fetch(
+        new Request(`https://crm.nix-0.com${path}`, {
+          method: "POST",
+        }),
+        env,
+      );
+      expect(missingHeaders.status).toBe(403);
+
+      // Valid same-origin request must pass CSRF gate (never 403)
+      const validSameOrigin = await worker.fetch(
+        new Request(`https://crm.nix-0.com${path}`, {
+          method: "POST",
+          headers: {
+            Origin: "https://crm.nix-0.com",
+            "Sec-Fetch-Site": "same-origin",
+            "Content-Type": "application/json",
+          },
+          body: path.endsWith("/upload") ? JSON.stringify({}) : undefined,
+        }),
+        env,
+      );
+      expect(validSameOrigin.status).not.toBe(403);
+    }
+
+    // Safe GET /status without Origin/Sec-Fetch-Site stays allowed
+    const statusRes = await worker.fetch(
+      new Request("https://crm.nix-0.com/api/storage/google-drive/status", { method: "GET" }),
+      env,
+    );
+    expect(statusRes.status).toBe(200);
+
+    // Bearer-authenticated /api/rpc stays cross-origin capable (e.g. Tauri)
+    const loginRes = await rpcCall(env, "login", { username: "admin", pin: "1234" });
+    const { token } = (await loginRes.json()) as { token: string };
+    const tauriRpcRes = await worker.fetch(
+      new Request("https://crm.nix-0.com/api/rpc", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+          Origin: "tauri://localhost",
+          "Sec-Fetch-Site": "cross-site",
+        },
+        body: JSON.stringify({ cmd: "dashboard_stats", args: {} }),
+      }),
+      env,
+    );
+    expect(tauriRpcRes.status).toBe(200);
+  });
+
+  it("preserves logo_data_url on companies returned by login RPC", async () => {
+    const db = new FakeD1Database();
+    const expectedLogo = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ";
+    db.companies[0].logo_data_url = expectedLogo;
+    const env = makeEnv(db);
+
+    const res = await rpcCall(env, "login", { username: "admin", pin: "1234" });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as { companies: Array<{ id: number; logo_data_url: string }> };
+    expect(data.companies.length).toBeGreaterThan(0);
+    expect(data.companies[0].logo_data_url).toBe(expectedLogo);
+  });
+
+  it("rejects malformed cursor objects with 400 invalid_cursor and explicit limit: null with 400 invalid_limit", async () => {
+    const db = new FakeD1Database();
+    const env = makeEnv(db);
+    const loginRes = await rpcCall(env, "login", { username: "admin", pin: "1234" });
+    const { token } = (await loginRes.json()) as { token: string };
+
+    const encodeRawCursor = (payload: unknown) =>
+      Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+
+    const invalidCursors = [
+      { foo: "bar" },
+      { name: "x", id: null },
+      { name: "x", id: "" },
+      { name: "x", id: 0 },
+      { name: "x", id: -1 },
+      { name: "x", id: 1, extra: "unexpected" },
+    ];
+
+    for (const bad of invalidCursors) {
+      const rpcBad = await rpcCall(
+        env,
+        "list_products",
+        { paginated: true, limit: 10, cursor: encodeRawCursor(bad) },
+        token,
+      );
+      expect(rpcBad.status).toBe(400);
+      expect(((await rpcBad.json()) as { code?: string }).code).toBe("invalid_cursor");
+    }
+
+    const nullLimitRes = await rpcCall(
+      env,
+      "list_products",
+      { paginated: true, limit: null },
+      token,
+    );
+    expect(nullLimitRes.status).toBe(400);
+    expect(((await nullLimitRes.json()) as { code?: string }).code).toBe("invalid_limit");
+
+    // Also verify /api/v1/operator/products rejects malformed cursor objects with 400
+    const opBad = await worker.fetch(
+      new Request(
+        `https://crm.nix-0.com/api/v1/operator/products?limit=10&cursor=${encodeURIComponent(
+          encodeRawCursor({ foo: "bar" }),
+        )}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      ),
+      env,
+    );
+    expect(opBad.status).toBe(400);
+  });
+
+  it("paginates WhatsApp sender lookup past 100 users in a tenant", async () => {
+    const db = new FakeD1Database();
+    for (let i = 10; i <= 125; i++) {
+      const uid = i;
+      db.users.push({
+        id: uid,
+        username: `user${uid}`,
+        display_name: `User ${uid}`,
+        phone: uid === 118 ? "+34 600 118 118" : `+34 600 000 ${String(uid).padStart(3, "0")}`,
+        avatar_data_url: "",
+        role: "cajero",
+        pin_hash: "unused",
+        active: 1,
+        created_at: "2026-01-01T00:00:00Z",
+        must_change_password: 0,
+        temp_password_issued_at: null,
+        is_master: 0,
+      });
+      db.companyMembers.push({ company_id: 1, user_id: uid, role: "cajero" });
+    }
+
+    const baseExecute = db.execute.bind(db);
+    db.execute = async (rawQuery: string, params: unknown[]) => {
+      const sql = rawQuery.replace(/\s+/g, " ").trim();
+      if (sql.includes("FROM company_whatsapp_links")) {
+        return { results: [], success: true, meta: {} };
+      }
+      if (sql.includes("INSERT INTO settings (key, value) VALUES ('whatsapp_webhook_trace'")) {
+        return { results: [], success: true, meta: { changes: 1 } };
+      }
+      if (sql.includes("FROM users u") && sql.includes("TRIM(COALESCE(u.phone, '')) != ''")) {
+        const afterId = Number(params[params.length - 2] ?? 0);
+        const limit = Number(params[params.length - 1] ?? 100);
+        const companyIds = new Set(params.slice(0, -2).map(Number));
+        const memberUids = new Set(
+          db.companyMembers
+            .filter((m) => companyIds.has(Number(m.company_id)))
+            .map((m) => Number(m.user_id)),
+        );
+        const rows = db.users
+          .filter(
+            (u) =>
+              u.active === 1 &&
+              String(u.phone ?? "").trim() !== "" &&
+              memberUids.has(Number(u.id)) &&
+              Number(u.id) > afterId,
+          )
+          .sort((a, b) => Number(a.id) - Number(b.id))
+          .slice(0, limit);
+        return { results: rows, success: true, meta: {} };
+      }
+      if (sql.includes("FROM companies c") && sql.includes("INNER JOIN company_members cm ON cm.company_id = c.id")) {
+        const uid = Number(params[0]);
+        const memberCids = new Set(
+          db.companyMembers.filter((m) => Number(m.user_id) === uid).map((m) => Number(m.company_id)),
+        );
+        return {
+          results: db.companies.filter((c) => memberCids.has(Number(c.id)) && Number(c.active) === 1),
+          success: true,
+          meta: {},
+        };
+      }
+      return baseExecute(rawQuery, params);
+    };
+
+    const env: Env = {
+      ...makeEnv(db),
+      GOWA_BASE_URL: "https://gowa.test.local",
+      GOWA_WEBHOOK_SECRET: "wa-webhook-secret",
+    };
+    const payload = JSON.stringify({
+      event: "message",
+      device_id: "hexa-1-1",
+      payload: {
+        from: "34600118118@s.whatsapp.net",
+        id: "msg-118",
+        type: "image",
+        image: { url: "https://example.invalid/receipt.jpg" },
+      },
+    });
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode("wa-webhook-secret"),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const sigBuf = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payload));
+    const sigHex = Array.from(new Uint8Array(sigBuf))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+
+    const originalFetch = globalThis.fetch;
+    const sentMessages: string[] = [];
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const target = String(input);
+        if (target.startsWith("https://gowa.test.local/devices/")) {
+          return Response.json({ results: { connected: true, logged_in: true } });
+        }
+        if (target === "https://gowa.test.local/send/message") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { message?: string };
+          sentMessages.push(String(body.message ?? ""));
+          return Response.json({ results: { message_id: "sent-1" } });
+        }
+        throw new Error(`Unexpected fetch: ${target}`);
+      }) as typeof fetch;
+
+      const res = await worker.fetch(
+        new Request("https://crm.nix-0.com/api/whatsapp/webhook", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-hub-signature-256": `sha256=${sigHex}`,
+          },
+          body: payload,
+        }),
+        env,
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { state?: string };
+      // User #118 is a cajero found past page 1 (>100 users), so media triggers "document_forbidden" instead of "ignored"
+      expect(body.state).toBe("document_forbidden");
+      expect(sentMessages.length).toBe(1);
     } finally {
       globalThis.fetch = originalFetch;
     }

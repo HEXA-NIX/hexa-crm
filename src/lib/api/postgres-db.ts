@@ -5367,7 +5367,7 @@ export const postgresApi = {
     return { connected: false };
   },
 
-  async ai_chat(messages: AiMessage[], token: string | null): Promise<AiChatResult> {
+  async ai_chat(messages: AiMessage[], token: string | null, requestOrigin?: string | null): Promise<AiChatResult> {
     const me = await requireSession(token);
     const settings = await this.get_settings(token);
     const configuredClientId = (settings.openai_oauth_client_id || process.env.OPENAI_OAUTH_CLIENT_ID || "").trim();
@@ -5377,10 +5377,11 @@ export const postgresApi = {
       this.list_sales(token),
       this.get_user_openai_oauth_state(me.id, configuredClientId),
     ]);
-    const configuredPublicUrl = String(process.env.HEXA_PUBLIC_APP_URL || "").trim();
+    const effectiveOrigin =
+      (requestOrigin ?? "").trim() || String(process.env.HEXA_PUBLIC_APP_URL || "").trim();
     const publicPaused =
-      Boolean(configuredPublicUrl) &&
-      !isOpenAiOAuthAllowedForOrigin(configuredPublicUrl, process.env.OPENAI_OAUTH_PUBLIC_ENABLED);
+      Boolean(effectiveOrigin) &&
+      !isOpenAiOAuthAllowedForOrigin(effectiveOrigin, process.env.OPENAI_OAUTH_PUBLIC_ENABLED);
     const aiConfig: AiProviderConfig = {
       aiProvider: settings.ai_provider ?? "auto",
       openaiOAuthAccessToken: oauth.access_token || null,
@@ -5404,15 +5405,16 @@ export const postgresApi = {
     return runAiChat(aiConfig, systemPrompt, messages);
   },
 
-  async ollama_health(token: string | null): Promise<AiHealth> {
+  async ollama_health(token: string | null, requestOrigin?: string | null): Promise<AiHealth> {
     const me = await requireSession(token);
     const settings = await this.get_settings(token);
     const configuredClientId = (settings.openai_oauth_client_id || process.env.OPENAI_OAUTH_CLIENT_ID || "").trim();
     const oauth = await this.get_user_openai_oauth_state(me.id, configuredClientId);
-    const configuredPublicUrl = String(process.env.HEXA_PUBLIC_APP_URL || "").trim();
+    const effectiveOrigin =
+      (requestOrigin ?? "").trim() || String(process.env.HEXA_PUBLIC_APP_URL || "").trim();
     const publicPaused =
-      Boolean(configuredPublicUrl) &&
-      !isOpenAiOAuthAllowedForOrigin(configuredPublicUrl, process.env.OPENAI_OAUTH_PUBLIC_ENABLED);
+      Boolean(effectiveOrigin) &&
+      !isOpenAiOAuthAllowedForOrigin(effectiveOrigin, process.env.OPENAI_OAUTH_PUBLIC_ENABLED);
     return checkAiHealth({
       aiProvider: settings.ai_provider ?? "auto",
       openaiOAuthAccessToken: oauth.access_token || null,

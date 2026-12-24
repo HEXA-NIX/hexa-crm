@@ -687,7 +687,37 @@ async function currentGoogleAccessToken(
   };
 }
 
+const SAFE_COOKIE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+function isSameOriginMutationAllowed(request: Request, expectedOrigin: string): boolean {
+  if (SAFE_COOKIE_METHODS.has(request.method.toUpperCase())) {
+    return true;
+  }
+
+  const secFetchSite = request.headers
+    .get("sec-fetch-site")
+    ?.trim()
+    .toLowerCase();
+  if (secFetchSite && secFetchSite !== "same-origin") {
+    return false;
+  }
+
+  const origin = request.headers.get("origin")?.trim();
+  if (origin) {
+    return origin !== "null" && origin === expectedOrigin;
+  }
+
+  return secFetchSite === "same-origin";
+}
+
 async function handleGoogleDriveHttp(request: Request, env: Env, url: URL): Promise<Response | null> {
+  if (
+    url.pathname.startsWith("/api/storage/google-drive/") &&
+    !isSameOriginMutationAllowed(request, url.origin)
+  ) {
+    return errorResponse("Solicitud cross-origin rechazada por política CSRF", 403);
+  }
+
   if (url.pathname === "/api/storage/google-drive/status" && request.method === "GET") {
     const raw = parseCookies(request)[GOOGLE_DRIVE_COOKIE];
     if (!raw) return json({ connected: false });
@@ -1278,27 +1308,39 @@ async function processWhatsAppExpenseMessage(
   let senderUser: { id: number; display_name: string; role: string; is_master: number } | null = null;
   for (const chunk of chunkArray(linkedCompanyIds, 50)) {
     const placeholders = chunk.map(() => "?").join(", ");
-    const candidateUsers = await env.DB.prepare(
-      `SELECT DISTINCT u.id, u.display_name, u.role, u.is_master, u.phone
-       FROM users u
-       INNER JOIN company_members cm ON cm.user_id = u.id
-       WHERE u.active = 1 AND cm.company_id IN (${placeholders})
-       LIMIT ?`,
-    )
-      .bind(...chunk, MAX_PAGE_LIMIT)
-      .all<{ id: number; display_name: string; role: string; is_master: number; phone: string }>();
-    const found = candidateUsers.results.find(
-      (u) => String(u.phone ?? "").replace(/\D/g, "") === senderDigits,
-    );
-    if (found) {
-      senderUser = {
-        id: Number(found.id),
-        display_name: String(found.display_name),
-        role: String(found.role),
-        is_master: Number(found.is_master ?? 0),
-      };
-      break;
+    let afterUserId = 0;
+    while (!senderUser) {
+      const candidateUsers = await env.DB.prepare(
+        `SELECT DISTINCT u.id, u.display_name, u.role, u.is_master, u.phone
+         FROM users u
+         INNER JOIN company_members cm ON cm.user_id = u.id
+         WHERE u.active = 1
+           AND TRIM(COALESCE(u.phone, '')) != ''
+           AND cm.company_id IN (${placeholders})
+           AND u.id > ?
+         ORDER BY u.id ASC
+         LIMIT ?`,
+      )
+        .bind(...chunk, afterUserId, MAX_PAGE_LIMIT)
+        .all<{ id: number; display_name: string; role: string; is_master: number; phone: string }>();
+      const found = candidateUsers.results.find(
+        (u) => String(u.phone ?? "").replace(/\D/g, "") === senderDigits,
+      );
+      if (found) {
+        senderUser = {
+          id: Number(found.id),
+          display_name: String(found.display_name),
+          role: String(found.role),
+          is_master: Number(found.is_master ?? 0),
+        };
+        break;
+      }
+      if (candidateUsers.results.length < MAX_PAGE_LIMIT) break;
+      const lastId = Number(candidateUsers.results[candidateUsers.results.length - 1]?.id ?? 0);
+      if (!Number.isFinite(lastId) || lastId <= afterUserId) break;
+      afterUserId = lastId;
     }
+    if (senderUser) break;
   }
 
   if (!senderUser) return { state: "ignored" };

@@ -22,8 +22,9 @@ function ensureDbInitialized(): Promise<void> {
   return dbInitPromise;
 }
 
-export const POST: RequestHandler = async ({ request }) => {
+export const POST: RequestHandler = async ({ request, url }) => {
   try {
+    const requestOrigin = url?.origin ?? new URL(request.url).origin;
     // Asegurar que la DB esté lista dentro del try para devolver error JSON legible si falla la conexión.
     if (!dbInitialized) {
       await ensureDbInitialized();
@@ -263,10 +264,10 @@ export const POST: RequestHandler = async ({ request }) => {
         result = await postgresApi.upload_project_file(args?.input, token);
         break;
       case "ai_chat":
-        result = await postgresApi.ai_chat(args?.messages, token);
+        result = await postgresApi.ai_chat(args?.messages, token, requestOrigin);
         break;
       case "ollama_health":
-        result = await postgresApi.ollama_health(token);
+        result = await postgresApi.ollama_health(token, requestOrigin);
         break;
       case "reset_demo":
         result = await postgresApi.reset_demo(token);

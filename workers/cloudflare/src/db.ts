@@ -59,12 +59,22 @@ export function parsePaginationArgs(args: Record<string, unknown> = {}): Paginat
   const paginated =
     args.paginated === true || args.cursor !== undefined || args.limit !== undefined;
   let limit = DEFAULT_PAGE_LIMIT;
-  if (args.limit !== undefined && args.limit !== null) {
+  if (args.limit !== undefined) {
+    if (
+      args.limit === null ||
+      typeof args.limit === "boolean" ||
+      (typeof args.limit === "string" && !args.limit.trim())
+    ) {
+      throw new HttpError("Límite de paginación no válido", 400, "invalid_limit");
+    }
     const num = Number(args.limit);
     if (!Number.isFinite(num) || num <= 0) {
       throw new HttpError("Límite de paginación no válido", 400, "invalid_limit");
     }
     limit = Math.min(MAX_PAGE_LIMIT, Math.max(1, Math.trunc(num)));
+  }
+  if (args.cursor !== undefined && args.cursor !== null && typeof args.cursor !== "string") {
+    throw new HttpError("Cursor de paginación no válido", 400, "invalid_cursor");
   }
   const cursor =
     typeof args.cursor === "string" && args.cursor.trim() ? args.cursor.trim() : null;
@@ -94,6 +104,13 @@ export function parseOperatorPagination(url: URL): PaginationArgs {
   };
 }
 
+export type CursorFieldType = "string" | "int" | "positive_int" | "number";
+export type CursorSchema = Record<string, CursorFieldType>;
+type CursorFieldValue<K extends CursorFieldType> = K extends "string" ? string : number;
+export type DecodedCursor<S extends CursorSchema> = {
+  [K in keyof S]: CursorFieldValue<S[K]>;
+};
+
 export function encodeCursor(payload: Record<string, unknown>): string {
   return encodeBase64(encoder.encode(JSON.stringify(payload)))
     .replace(/\+/g, "-")
@@ -101,9 +118,10 @@ export function encodeCursor(payload: Record<string, unknown>): string {
     .replace(/=+$/g, "");
 }
 
-export function decodeCursor<T extends Record<string, unknown>>(
+export function decodeCursor<const S extends CursorSchema>(
   cursor: string | null | undefined,
-): T | null {
+  schema: S,
+): DecodedCursor<S> | null {
   if (!cursor || typeof cursor !== "string" || !cursor.trim()) return null;
   try {
     const bytes = decodeBase64Chunked(cursor.trim());
@@ -111,7 +129,27 @@ export function decodeCursor<T extends Record<string, unknown>>(
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new HttpError("Cursor de paginación no válido", 400, "invalid_cursor");
     }
-    return parsed as T;
+    const record = parsed as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      if (!(key in schema)) {
+        throw new HttpError("Cursor de paginación no válido", 400, "invalid_cursor");
+      }
+    }
+    for (const [key, kind] of Object.entries(schema)) {
+      const val = record[key];
+      const valid =
+        kind === "string"
+          ? typeof val === "string"
+          : kind === "int"
+            ? typeof val === "number" && Number.isInteger(val)
+            : kind === "positive_int"
+              ? typeof val === "number" && Number.isInteger(val) && val > 0
+              : typeof val === "number" && Number.isFinite(val);
+      if (!valid) {
+        throw new HttpError("Cursor de paginación no válido", 400, "invalid_cursor");
+      }
+    }
+    return record as DecodedCursor<S>;
   } catch (err) {
     if (err instanceof HttpError) throw err;
     throw new HttpError("Cursor de paginación no válido", 400, "invalid_cursor");

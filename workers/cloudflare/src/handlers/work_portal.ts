@@ -346,7 +346,7 @@ async function listWorkProjectsPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<WorkProject>> {
-  const decoded = decodeCursor<{ created_at?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { created_at: "string", id: "positive_int" });
   const clauses = ["(company_id = ? OR task_company_id = ?)"];
   const params: unknown[] = [companyId, companyId];
   const trimmedStatus = statusFilter?.trim();
@@ -354,9 +354,9 @@ async function listWorkProjectsPage(
     clauses.push("status = ?");
     params.push(trimmedStatus);
   }
-  if (decoded && typeof decoded.created_at === "string" && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("(created_at < ? OR (created_at = ? AND id < ?))");
-    params.push(decoded.created_at, decoded.created_at, Number(decoded.id));
+    params.push(decoded.created_at, decoded.created_at, decoded.id);
   }
   params.push(limit + 1);
   const rows = await env.DB.prepare(
@@ -796,7 +796,7 @@ async function listWorkItemsPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<WorkItem>> {
-  const decoded = decodeCursor<{ sort_order?: unknown; created_at?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { sort_order: "number", created_at: "string", id: "positive_int" });
   let workCompanyId = companyId;
   if (typeof filters?.project_id === "number") {
     const proj = await env.DB.prepare(
@@ -858,17 +858,12 @@ async function listWorkItemsPage(
     }
   }
 
-  if (
-    decoded &&
-    Number.isFinite(Number(decoded.sort_order)) &&
-    typeof decoded.created_at === "string" &&
-    Number.isInteger(Number(decoded.id))
-  ) {
-    const sortOrder = Number(decoded.sort_order);
+  if (decoded) {
+    const sortOrder = decoded.sort_order;
     clauses.push(
       "(wi.sort_order > ? OR (wi.sort_order = ? AND (wi.created_at < ? OR (wi.created_at = ? AND wi.id < ?))))",
     );
-    params.push(sortOrder, sortOrder, decoded.created_at, decoded.created_at, Number(decoded.id));
+    params.push(sortOrder, sortOrder, decoded.created_at, decoded.created_at, decoded.id);
   }
 
   params.push(limit + 1);
@@ -904,12 +899,12 @@ async function listWorkMembersPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<WorkMember>> {
-  const decoded = decodeCursor<{ id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { id: "positive_int" });
   const clauses = ["cm.company_id = ?", "u.active = 1"];
   const params: unknown[] = [companyId];
-  if (decoded && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("u.id > ?");
-    params.push(Number(decoded.id));
+    params.push(decoded.id);
   }
   params.push(limit + 1);
   const rows = await env.DB.prepare(
@@ -1371,12 +1366,12 @@ async function listWorkCategoriesPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<WorkCategory>> {
-  const decoded = decodeCursor<{ name?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { name: "string", id: "positive_int" });
   const clauses = ["company_id = ?", "archived_at IS NULL"];
   const params: unknown[] = [companyId];
-  if (decoded && typeof decoded.name === "string" && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("(name > ? OR (name = ? AND id > ?))");
-    params.push(decoded.name, decoded.name, Number(decoded.id));
+    params.push(decoded.name, decoded.name, decoded.id);
   }
   params.push(limit + 1);
   const rows = await env.DB.prepare(
@@ -1735,12 +1730,12 @@ async function portalListProjectsPage(
   cursor: string | null,
   limit: number,
 ): Promise<PaginatedResult<ClientPortalProject>> {
-  const decoded = decodeCursor<{ updated_at?: unknown; id?: unknown }>(cursor);
+  const decoded = decodeCursor(cursor, { updated_at: "string", id: "positive_int" });
   const clauses = ["access.user_id = ?", "p.status <> 'archived'"];
   const params: unknown[] = [userId];
-  if (decoded && typeof decoded.updated_at === "string" && Number.isInteger(Number(decoded.id))) {
+  if (decoded) {
     clauses.push("(p.updated_at < ? OR (p.updated_at = ? AND p.id < ?))");
-    params.push(decoded.updated_at, decoded.updated_at, Number(decoded.id));
+    params.push(decoded.updated_at, decoded.updated_at, decoded.id);
   }
   params.push(limit + 1);
   const rows = await env.DB.prepare(

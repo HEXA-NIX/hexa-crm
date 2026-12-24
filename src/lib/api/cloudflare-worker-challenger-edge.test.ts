@@ -683,7 +683,10 @@ describe("Cloudflare Worker Gate 2 Challenger Probes (Work/Portal, Scaling, Goog
     expect(
       (
         await worker.fetch(
-          new Request("https://crm.nix-0.com/api/storage/google-drive/connect", { method: "POST" }),
+          new Request("https://crm.nix-0.com/api/storage/google-drive/connect", {
+            method: "POST",
+            headers: { Origin: "https://crm.nix-0.com", "Sec-Fetch-Site": "same-origin" },
+          }),
           unconfEnv,
         )
       ).status,
@@ -697,7 +700,10 @@ describe("Cloudflare Worker Gate 2 Challenger Probes (Work/Portal, Scaling, Goog
 
     // Cookie Secure attribute differs between http:// and https://
     const httpConnect = await worker.fetch(
-      new Request("http://localhost:1420/api/storage/google-drive/connect", { method: "POST" }),
+      new Request("http://localhost:1420/api/storage/google-drive/connect", {
+        method: "POST",
+        headers: { Origin: "http://localhost:1420", "Sec-Fetch-Site": "same-origin" },
+      }),
       env,
     );
     expect(httpConnect.status).toBe(200);
@@ -707,7 +713,10 @@ describe("Cloudflare Worker Gate 2 Challenger Probes (Work/Portal, Scaling, Goog
     expect(httpCookie).not.toContain("Secure");
 
     const httpsConnect = await worker.fetch(
-      new Request("https://crm.nix-0.com/api/storage/google-drive/connect", { method: "POST" }),
+      new Request("https://crm.nix-0.com/api/storage/google-drive/connect", {
+        method: "POST",
+        headers: { Origin: "https://crm.nix-0.com", "Sec-Fetch-Site": "same-origin" },
+      }),
       env,
     );
     const httpsCookie = httpsConnect.headers.get("set-cookie")!;
@@ -758,7 +767,11 @@ describe("Cloudflare Worker Gate 2 Challenger Probes (Work/Portal, Scaling, Goog
         await worker.fetch(
           new Request("https://crm.nix-0.com/api/storage/google-drive/upload", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: {
+              "Content-Type": "application/json",
+              Origin: "https://crm.nix-0.com",
+              "Sec-Fetch-Site": "same-origin",
+            },
             body: JSON.stringify({ name: "a.txt", content_base64: btoa("a") }),
           }),
           env,
@@ -770,7 +783,12 @@ describe("Cloudflare Worker Gate 2 Challenger Probes (Work/Portal, Scaling, Goog
     const invalidB64Upload = await worker.fetch(
       new Request("https://crm.nix-0.com/api/storage/google-drive/upload", {
         method: "POST",
-        headers: { "Content-Type": "application/json", Cookie: oauthCookie },
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: oauthCookie,
+          Origin: "https://crm.nix-0.com",
+          "Sec-Fetch-Site": "same-origin",
+        },
         body: JSON.stringify({ name: "a.txt", content_base64: "invalid*base64*!!" }),
       }),
       env,
@@ -782,7 +800,12 @@ describe("Cloudflare Worker Gate 2 Challenger Probes (Work/Portal, Scaling, Goog
     const oversizedUpload = await worker.fetch(
       new Request("https://crm.nix-0.com/api/storage/google-drive/upload", {
         method: "POST",
-        headers: { "Content-Type": "application/json", Cookie: oauthCookie },
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: oauthCookie,
+          Origin: "https://crm.nix-0.com",
+          "Sec-Fetch-Site": "same-origin",
+        },
         body: JSON.stringify({ name: "huge.bin", content_base64: oversizedB64 }),
       }),
       env,

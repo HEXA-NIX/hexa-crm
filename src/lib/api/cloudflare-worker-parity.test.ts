@@ -1374,13 +1374,19 @@ describe("Cloudflare Worker v0.5.0 full RPC & HTTP parity", () => {
 
       // Google Drive: 503 when unconfigured, full OAuth + upload when configured
       const unconfDrive = await worker.fetch(
-        new Request("https://crm.nix-0.com/api/storage/google-drive/connect", { method: "POST" }),
+        new Request("https://crm.nix-0.com/api/storage/google-drive/connect", {
+          method: "POST",
+          headers: { Origin: "https://crm.nix-0.com", "Sec-Fetch-Site": "same-origin" },
+        }),
         makeEnv(db),
       );
       expect(unconfDrive.status).toBe(503);
 
       const gdConnect = await worker.fetch(
-        new Request("https://crm.nix-0.com/api/storage/google-drive/connect", { method: "POST" }),
+        new Request("https://crm.nix-0.com/api/storage/google-drive/connect", {
+          method: "POST",
+          headers: { Origin: "https://crm.nix-0.com", "Sec-Fetch-Site": "same-origin" },
+        }),
         env,
       );
       expect(gdConnect.status).toBe(200);
@@ -1414,7 +1420,12 @@ describe("Cloudflare Worker v0.5.0 full RPC & HTTP parity", () => {
       const gdUpload = await worker.fetch(
         new Request("https://crm.nix-0.com/api/storage/google-drive/upload", {
           method: "POST",
-          headers: { "Content-Type": "application/json", Cookie: oauthCookie },
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: oauthCookie,
+            Origin: "https://crm.nix-0.com",
+            "Sec-Fetch-Site": "same-origin",
+          },
           body: JSON.stringify({
             name: "contrato.txt",
             mime_type: "text/plain",
