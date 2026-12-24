@@ -40,6 +40,125 @@ export class HttpError extends Error {
   }
 }
 
+export const DEFAULT_PAGE_LIMIT = 100;
+export const MAX_PAGE_LIMIT = 100;
+
+export type PaginatedResult<T> = {
+  items: T[];
+  next_cursor: string | null;
+  has_more: boolean;
+};
+
+export type PaginationArgs = {
+  paginated: boolean;
+  cursor: string | null;
+  limit: number;
+};
+
+export function parsePaginationArgs(args: Record<string, unknown> = {}): PaginationArgs {
+  const paginated =
+    args.paginated === true || args.cursor !== undefined || args.limit !== undefined;
+  let limit = DEFAULT_PAGE_LIMIT;
+  if (args.limit !== undefined && args.limit !== null) {
+    const num = Number(args.limit);
+    if (!Number.isFinite(num) || num <= 0) {
+      throw new HttpError("Límite de paginación no válido", 400, "invalid_limit");
+    }
+    limit = Math.min(MAX_PAGE_LIMIT, Math.max(1, Math.trunc(num)));
+  }
+  const cursor =
+    typeof args.cursor === "string" && args.cursor.trim() ? args.cursor.trim() : null;
+  return { paginated, cursor, limit };
+}
+
+export function parseOperatorPagination(url: URL): PaginationArgs {
+  const hasCursor = url.searchParams.has("cursor");
+  const hasLimit = url.searchParams.has("limit");
+  const hasPaginated =
+    url.searchParams.get("paginated") === "1" || url.searchParams.get("paginated") === "true";
+  const paginated = hasCursor || hasLimit || hasPaginated;
+  let limit = DEFAULT_PAGE_LIMIT;
+  if (hasLimit) {
+    const rawLimit = url.searchParams.get("limit")?.trim() ?? "";
+    const num = Number(rawLimit);
+    if (!rawLimit || !Number.isFinite(num) || num <= 0) {
+      throw new HttpError("Límite de paginación no válido", 400, "invalid_limit");
+    }
+    limit = Math.min(MAX_PAGE_LIMIT, Math.max(1, Math.trunc(num)));
+  }
+  const rawCursor = url.searchParams.get("cursor")?.trim() ?? "";
+  return {
+    paginated,
+    cursor: rawCursor || null,
+    limit,
+  };
+}
+
+export function encodeCursor(payload: Record<string, unknown>): string {
+  return encodeBase64(encoder.encode(JSON.stringify(payload)))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+}
+
+export function decodeCursor<T extends Record<string, unknown>>(
+  cursor: string | null | undefined,
+): T | null {
+  if (!cursor || typeof cursor !== "string" || !cursor.trim()) return null;
+  try {
+    const bytes = decodeBase64Chunked(cursor.trim());
+    const parsed = JSON.parse(decoder.decode(bytes));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new HttpError("Cursor de paginación no válido", 400, "invalid_cursor");
+    }
+    return parsed as T;
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    throw new HttpError("Cursor de paginación no válido", 400, "invalid_cursor");
+  }
+}
+
+export async function collectAllKeysetPages<T>(
+  fetchPage: (cursor: string | null, limit: number) => Promise<PaginatedResult<T>>,
+  pageSize = MAX_PAGE_LIMIT,
+): Promise<T[]> {
+  const all: T[] = [];
+  let cursor: string | null = null;
+  const seenCursors = new Set<string>();
+  do {
+    const page = await fetchPage(cursor, pageSize);
+    all.push(...page.items);
+    if (!page.has_more || !page.next_cursor) break;
+    if (seenCursors.has(page.next_cursor)) break;
+    seenCursors.add(page.next_cursor);
+    cursor = page.next_cursor;
+  } while (true);
+  return all;
+}
+
+export function combineAbortAndTimeout(
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
 export function json(data: unknown, status = 200, extraHeaders?: HeadersInit): Response {
   const headers = new Headers(extraHeaders);
   if (!headers.has("Cache-Control")) {
@@ -506,16 +625,31 @@ export async function requireActiveCompany(
     }
   }
 
-  const accessibleRows = await env.DB.prepare(
-    "SELECT c.* FROM companies c JOIN company_members m ON m.company_id=c.id WHERE m.user_id=? AND c.active=1 ORDER BY c.id",
-  )
-    .bind(user.id)
-    .all<CompanyRow>();
-  const accessible = accessibleRows.results.map(formatCompanyRow);
+  const accessibleRows: CompanyRow[] = [];
+  let afterId = 0;
+  while (true) {
+    const page = await env.DB.prepare(
+      `SELECT c.id, c.code, c.legal_name, c.trade_name, c.nif, c.kind, c.entity_type,
+              c.address, c.postal_code, c.city, c.province, c.country, c.email, c.phone, c.active, c.created_at
+       FROM companies c
+       JOIN company_members m ON m.company_id = c.id
+       WHERE m.user_id = ? AND c.active = 1 AND c.id > ?
+       ORDER BY c.id ASC
+       LIMIT ?`,
+    )
+      .bind(user.id, afterId, MAX_PAGE_LIMIT)
+      .all<CompanyRow>();
+    accessibleRows.push(...page.results);
+    if (page.results.length < MAX_PAGE_LIMIT) break;
+    const nextAfterId = Number(page.results[page.results.length - 1]?.id ?? 0);
+    if (nextAfterId <= afterId) break;
+    afterId = nextAfterId;
+  }
+  const accessible = accessibleRows.map(formatCompanyRow);
   let resolved = pickDefaultCompanyId(accessible, preferred);
   if (resolved == null && user.is_master) {
-    const firstActive = await env.DB.prepare("SELECT * FROM companies WHERE active = 1 ORDER BY id LIMIT 1")
-      .first<CompanyRow>();
+    const firstActive = await env.DB.prepare("SELECT id FROM companies WHERE active = 1 ORDER BY id LIMIT 1")
+      .first<{ id: number }>();
     resolved = firstActive?.id != null ? Number(firstActive.id) : null;
   }
   if (resolved == null) {
@@ -538,14 +672,29 @@ export async function readSettings(
   companyId: number,
   env?: Partial<Env>,
 ): Promise<WorkerSettings> {
-  const [settingsResult, companyRow] = await Promise.all([
-    db.prepare("SELECT key,value FROM settings").all<{ key: string; value: string }>(),
+  const settingsRows: { key: string; value: string }[] = [];
+  const loadSettingsRows = async () => {
+    let afterKey = "";
+    while (true) {
+      const page = await db
+        .prepare("SELECT key, value FROM settings WHERE key > ? ORDER BY key ASC LIMIT ?")
+        .bind(afterKey, MAX_PAGE_LIMIT)
+        .all<{ key: string; value: string }>();
+      settingsRows.push(...page.results);
+      if (page.results.length < MAX_PAGE_LIMIT) break;
+      const nextKey = String(page.results[page.results.length - 1]?.key ?? "");
+      if (!nextKey || nextKey <= afterKey) break;
+      afterKey = nextKey;
+    }
+  };
+  const [, companyRow] = await Promise.all([
+    loadSettingsRows(),
     companyId > 0
       ? db.prepare("SELECT trade_name FROM companies WHERE id = ?").bind(companyId).first<{ trade_name?: string }>()
       : Promise.resolve(null),
   ]);
 
-  const raw = Object.fromEntries(settingsResult.results.map((row) => [row.key, row.value]));
+  const raw = Object.fromEntries(settingsRows.map((row) => [row.key, row.value]));
   const getVal = (key: string, fallback = ""): string =>
     raw[companySettingKey(companyId, key)] ?? raw[key] ?? fallback;
 
@@ -611,6 +760,7 @@ export async function extractExpenseFromImage(
     env?: Env;
     settings?: WorkerSettings;
     openaiOAuthToken?: string;
+    signal?: AbortSignal;
   } = {},
 ): Promise<Partial<ExpenseDocumentInput>> {
   const match = /^data:([^;,]+);base64,(.+)$/s.exec(dataUrl.trim());
@@ -629,12 +779,13 @@ export async function extractExpenseFromImage(
 
   if (ollamaUrl) {
     const model = (options.model || "llama3.2-vision").trim();
+    const { signal, cleanup } = combineAbortAndTimeout(90_000, options.signal);
     let response: Response;
     try {
       response = await fetch(`${ollamaUrl}/api/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(90_000),
+        signal,
         body: JSON.stringify({
           model,
           stream: false,
@@ -653,8 +804,10 @@ export async function extractExpenseFromImage(
     } catch (err) {
       throw new HttpError(
         `No se puede conectar con Ollama Vision en ${ollamaUrl}: ${err instanceof Error ? err.message : "fallo de red"}`,
-        503,
+        options.signal?.aborted ? 499 : 503,
       );
+    } finally {
+      cleanup();
     }
     if (!response.ok) {
       throw new HttpError(`No se pudo ejecutar OCR/visión (HTTP ${response.status})`, 502);
@@ -679,6 +832,7 @@ export async function extractExpenseFromImage(
     ).trim();
 
     if (apiKey) {
+      const { signal, cleanup } = combineAbortAndTimeout(90_000, options.signal);
       let response: Response;
       try {
         response = await fetch(`${baseUrl}/chat/completions`, {
@@ -687,7 +841,7 @@ export async function extractExpenseFromImage(
             "Content-Type": "application/json",
             Authorization: `Bearer ${apiKey}`,
           },
-          signal: AbortSignal.timeout(90_000),
+          signal,
           body: JSON.stringify({
             model,
             messages: [
@@ -706,8 +860,10 @@ export async function extractExpenseFromImage(
       } catch (err) {
         throw new HttpError(
           `No se pudo conectar con OpenAI Vision: ${err instanceof Error ? err.message : "fallo de red"}`,
-          503,
+          options.signal?.aborted ? 499 : 503,
         );
+      } finally {
+        cleanup();
       }
       if (!response.ok) {
         throw new HttpError(`No se pudo ejecutar OCR/visión con OpenAI (HTTP ${response.status})`, 502);
@@ -718,6 +874,7 @@ export async function extractExpenseFromImage(
       return parseVisionJson(String(data?.choices?.[0]?.message?.content ?? ""), caption);
     }
 
+    const { signal, cleanup } = combineAbortAndTimeout(90_000, options.signal);
     let response: Response;
     try {
       response = await fetch(`${baseUrl}/responses`, {
@@ -726,7 +883,7 @@ export async function extractExpenseFromImage(
           "Content-Type": "application/json",
           Authorization: `Bearer ${oauthToken}`,
         },
-        signal: AbortSignal.timeout(90_000),
+        signal,
         body: JSON.stringify({
           model,
           input: [
@@ -745,8 +902,10 @@ export async function extractExpenseFromImage(
     } catch (err) {
       throw new HttpError(
         `No se pudo conectar con ChatGPT OAuth Vision: ${err instanceof Error ? err.message : "fallo de red"}`,
-        503,
+        options.signal?.aborted ? 499 : 503,
       );
+    } finally {
+      cleanup();
     }
     if (!response.ok) {
       throw new HttpError(`No se pudo ejecutar OCR/visión con ChatGPT OAuth (HTTP ${response.status})`, 502);

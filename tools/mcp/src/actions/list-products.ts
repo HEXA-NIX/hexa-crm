@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { callRpc, errorResult, textResult } from "../rpc-client.js";
+import { callRpcAllPages, errorResult, textResult } from "../rpc-client.js";
 import type { ActionMeta } from "./_types.js";
 
 export const meta: ActionMeta = {
@@ -19,7 +19,7 @@ const input = {
 export function register(server: McpServer): void {
   server.tool(meta.name, meta.description, input, async ({ active_only }) => {
     try {
-      const data = await callRpc("list_products", {
+      const data = await callRpcAllPages("list_products", {
         active_only: active_only ?? true,
       });
       return textResult(data);

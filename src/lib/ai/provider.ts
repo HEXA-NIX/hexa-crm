@@ -393,25 +393,54 @@ function parseOpenAiModelsPayload(payload: unknown): string[] {
   return collected;
 }
 
+export type AiCallOptions = {
+  signal?: AbortSignal;
+};
+
+function resolveAbortSignal(options?: AiCallOptions | AbortSignal): AbortSignal | undefined {
+  if (!options) return undefined;
+  return options instanceof AbortSignal ? options : options.signal;
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  return (
+    err instanceof Error &&
+    (err.name === "AbortError" || err.name === "TimeoutError")
+  );
+}
+
 async function fetchWithTimeout(
   fetchImpl: typeof fetch,
   url: string,
   init: RequestInit,
   timeoutMs: number,
+  externalSignal?: AbortSignal,
 ): Promise<Response> {
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await fetchImpl(url, { ...init, signal: controller.signal });
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
   }
 }
 
 export async function checkAiHealth(
   config: AiProviderConfig,
   fetchImpl: typeof fetch = fetch,
+  options?: AiCallOptions | AbortSignal,
 ): Promise<AiHealth> {
+  const signal = resolveAbortSignal(options);
   let target: ResolvedAiTarget;
   try {
     target = resolveAiTarget(config);
@@ -473,6 +502,7 @@ export async function checkAiHealth(
           headers: { Authorization: `Bearer ${bearerToken}` },
         },
         8000,
+        signal,
       );
       if (!res.ok) {
         const body = await res.text().catch(() => "");
@@ -499,7 +529,7 @@ export async function checkAiHealth(
         openai_key_configured: target.openaiKeyConfigured,
         ...oauthFields,
       };
-    } catch {
+    } catch (err) {
       return {
         ok: false,
         models: [...RECOMMENDED_OPENAI_MODELS],
@@ -508,9 +538,11 @@ export async function checkAiHealth(
         active_model: target.model,
         openai_key_configured: target.openaiKeyConfigured,
         ...oauthFields,
-        error: isOAuth
-          ? "No se pudo conectar con ChatGPT OAuth (OpenAI)."
-          : "No se pudo conectar con la API de OpenAI.",
+        error: isAbortError(err, signal)
+          ? "Solicitud cancelada."
+          : isOAuth
+            ? "No se pudo conectar con ChatGPT OAuth (OpenAI)."
+            : "No se pudo conectar con la API de OpenAI.",
       };
     }
   }
@@ -534,6 +566,7 @@ export async function checkAiHealth(
       `${target.baseUrl}/api/tags`,
       { method: "GET" },
       5000,
+      signal,
     );
     if (!res.ok) {
       return {
@@ -560,7 +593,7 @@ export async function checkAiHealth(
       openai_key_configured: target.openaiKeyConfigured,
       ...oauthFields,
     };
-  } catch {
+  } catch (err) {
     return {
       ok: false,
       models: [],
@@ -569,7 +602,9 @@ export async function checkAiHealth(
       active_model: target.model,
       openai_key_configured: target.openaiKeyConfigured,
       ...oauthFields,
-      error: "No se pudo conectar con Ollama en la URL configurada.",
+      error: isAbortError(err, signal)
+        ? "Solicitud cancelada."
+        : "No se pudo conectar con Ollama en la URL configurada.",
     };
   }
 }
@@ -628,12 +663,25 @@ function jsonErrorResponse(message: string, status: number): Response {
   });
 }
 
-async function readResponsesSseReply(body: ReadableStream<Uint8Array>): Promise<{
+async function readResponsesSseReply(
+  body: ReadableStream<Uint8Array>,
+  signal?: AbortSignal,
+): Promise<{
   reply: string;
   error?: string;
   model?: string;
 }> {
   const reader = body.getReader();
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  if (signal) {
+    if (signal.aborted) {
+      await reader.cancel().catch(() => {});
+      return { reply: "", error: "Solicitud cancelada." };
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
   const decoder = new TextDecoder();
   let buffer = "";
   let reply = "";
@@ -666,17 +714,21 @@ async function readResponsesSseReply(body: ReadableStream<Uint8Array>): Promise<
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-    for (const line of lines) processLine(line);
-  }
-  buffer += decoder.decode();
-  if (buffer.trim()) {
-    for (const line of buffer.split("\n")) processLine(line);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) processLine(line);
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const line of buffer.split("\n")) processLine(line);
+    }
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
   }
 
   return {
@@ -691,7 +743,9 @@ export async function runAiChat(
   systemPrompt: string,
   messages: AiMessage[],
   fetchImpl: typeof fetch = fetch,
+  options?: AiCallOptions | AbortSignal,
 ): Promise<AiChatResult> {
+  const signal = resolveAbortSignal(options);
   let target: ResolvedAiTarget;
   try {
     target = resolveAiTarget(config);
@@ -723,6 +777,7 @@ export async function runAiChat(
           "Content-Type": "application/json",
           Authorization: `Bearer ${target.accessToken}`,
         },
+        signal,
         body: JSON.stringify({
           model: target.model,
           instructions: systemPrompt,
@@ -742,7 +797,7 @@ export async function runAiChat(
       if (!res.body) {
         return { reply: "Respuesta vacía de OpenAI.", model: target.model, offline: true };
       }
-      const collected = await readResponsesSseReply(res.body);
+      const collected = await readResponsesSseReply(res.body, signal);
       if (collected.error && !collected.reply) {
         return { reply: collected.error, model: target.model, offline: true };
       }
@@ -751,9 +806,11 @@ export async function runAiChat(
         model: collected.model || target.model,
         offline: false,
       };
-    } catch {
+    } catch (err) {
       return {
-        reply: "No se pudo conectar con ChatGPT OAuth (OpenAI).",
+        reply: isAbortError(err, signal)
+          ? "Solicitud cancelada."
+          : "No se pudo conectar con ChatGPT OAuth (OpenAI).",
         model: target.model,
         offline: true,
       };
@@ -778,6 +835,7 @@ export async function runAiChat(
           "Content-Type": "application/json",
           Authorization: `Bearer ${target.apiKey}`,
         },
+        signal,
         // Omit temperature for compatibility with GPT-5 / GPT-6 / reasoning models.
         body: JSON.stringify({
           model: target.model,
@@ -804,9 +862,11 @@ export async function runAiChat(
         model: data?.model || target.model,
         offline: false,
       };
-    } catch {
+    } catch (err) {
       return {
-        reply: "No se pudo conectar con la API de OpenAI.",
+        reply: isAbortError(err, signal)
+          ? "Solicitud cancelada."
+          : "No se pudo conectar con la API de OpenAI.",
         model: target.model,
         offline: true,
       };
@@ -825,6 +885,7 @@ export async function runAiChat(
     const res = await fetchImpl(`${target.baseUrl}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal,
       body: JSON.stringify(ollamaChatBody(target.model, payloadMsgs, { num_predict: 512 })),
     });
     if (!res.ok) {
@@ -852,14 +913,92 @@ export async function runAiChat(
       model: data.model || target.model,
       offline: false,
     };
-  } catch {
+  } catch (err) {
     return {
-      reply:
-        "No se puede conectar con Ollama. Comprueba que está activo y accesible desde el servidor.",
+      reply: isAbortError(err, signal)
+        ? "Solicitud cancelada."
+        : "No se puede conectar con Ollama. Comprueba que está activo y accesible desde el servidor.",
       model: target.model,
       offline: true,
     };
   }
+}
+
+function buildNormalizedSseStream(
+  body: ReadableStream<Uint8Array> | null,
+  emitLine: (line: string, controller: ReadableStreamDefaultController<Uint8Array>, encoder: TextEncoder) => void,
+  signal?: AbortSignal,
+): ReadableStream<Uint8Array> {
+  const sseEncoder = new TextEncoder();
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let onAbort: (() => void) | null = null;
+
+  return new ReadableStream<Uint8Array>({
+    async start(controller) {
+      if (!body) {
+        controller.close();
+        return;
+      }
+      if (signal?.aborted) {
+        controller.close();
+        return;
+      }
+      const reader = body.getReader();
+      activeReader = reader;
+      onAbort = () => {
+        void reader.cancel().catch(() => {});
+        try {
+          controller.close();
+        } catch {
+          // Ignore if controller is already closed/errored.
+        }
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      const decoder = new TextDecoder();
+      let buffer = "";
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const line of lines) emitLine(line, controller, sseEncoder);
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const line of buffer.split("\n")) emitLine(line, controller, sseEncoder);
+        }
+        try {
+          controller.close();
+        } catch {
+          // Already closed on abort.
+        }
+      } catch (err) {
+        if (isAbortError(err, signal)) {
+          try {
+            controller.close();
+          } catch {
+            // Already closed on abort.
+          }
+          return;
+        }
+        try {
+          controller.error(err);
+        } catch {
+          // Ignore if controller already closed.
+        }
+      } finally {
+        if (onAbort) signal?.removeEventListener("abort", onAbort);
+        activeReader = null;
+      }
+    },
+    cancel() {
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+      return activeReader?.cancel().catch(() => {});
+    },
+  });
 }
 
 export async function streamAiChat(
@@ -867,7 +1006,12 @@ export async function streamAiChat(
   systemPrompt: string,
   messages: AiMessage[],
   fetchImpl: typeof fetch = fetch,
+  options?: AiCallOptions | AbortSignal,
 ): Promise<Response> {
+  const signal = resolveAbortSignal(options);
+  if (signal?.aborted) {
+    return jsonErrorResponse("Solicitud cancelada.", 499);
+  }
   let target: ResolvedAiTarget;
   try {
     target = resolveAiTarget(config);
@@ -878,8 +1022,6 @@ export async function streamAiChat(
   if (target.provider === "unconfigured") {
     return jsonErrorResponse(UNCONFIGURED_MSG, 503);
   }
-
-  const sseEncoder = new TextEncoder();
 
   if (target.provider === "openai_oauth") {
     if (!target.configured || !target.accessToken) {
@@ -897,6 +1039,7 @@ export async function streamAiChat(
           "Content-Type": "application/json",
           Authorization: `Bearer ${target.accessToken}`,
         },
+        signal,
         body: JSON.stringify({
           model: target.model,
           instructions: systemPrompt,
@@ -905,7 +1048,10 @@ export async function streamAiChat(
           stream: true,
         }),
       });
-    } catch {
+    } catch (err) {
+      if (isAbortError(err, signal)) {
+        return jsonErrorResponse("Solicitud cancelada.", 499);
+      }
       return jsonErrorResponse("No se pudo conectar con ChatGPT OAuth (OpenAI)", 502);
     }
 
@@ -914,65 +1060,38 @@ export async function streamAiChat(
       return jsonErrorResponse(friendlyOpenAiError(upstream.status, body, true), 502);
     }
 
-    const stream = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        if (!upstream.body) {
-          controller.close();
-          return;
-        }
-        const reader = upstream.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-
-        const emitResponsesLine = (line: string) => {
-          const trimmed = line.trim();
-          if (!trimmed || !trimmed.startsWith("data:")) return;
-          const payloadStr = trimmed.slice(5).trim();
-          if (!payloadStr || payloadStr === "[DONE]") return;
-          try {
-            const parsed = JSON.parse(payloadStr) as Record<string, unknown>;
-            const type = String(parsed.type ?? "");
-            if (type === "response.output_text.delta" && typeof parsed.delta === "string") {
-              if (parsed.delta) {
-                controller.enqueue(
-                  sseEncoder.encode(`data: ${JSON.stringify({ content: parsed.delta, thinking: "" })}\n\n`),
-                );
-              }
-              return;
-            }
-            if (type === "error" || type === "response.failed") {
-              const errMsg = parseResponsesStreamError(parsed);
-              if (errMsg) {
-                controller.enqueue(
-                  sseEncoder.encode(`data: ${JSON.stringify({ content: `\n\n${errMsg}`, thinking: "" })}\n\n`),
-                );
-              }
-            }
-          } catch {
-            // Ignore malformed or partial SSE frame.
-          }
-        };
-
+    const stream = buildNormalizedSseStream(
+      upstream.body,
+      (line, controller, encoder) => {
+        const trimmed = line.trim();
+        if (!trimmed || !trimmed.startsWith("data:")) return;
+        const payloadStr = trimmed.slice(5).trim();
+        if (!payloadStr || payloadStr === "[DONE]") return;
         try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split("\n");
-            buffer = lines.pop() ?? "";
-            for (const line of lines) emitResponsesLine(line);
+          const parsed = JSON.parse(payloadStr) as Record<string, unknown>;
+          const type = String(parsed.type ?? "");
+          if (type === "response.output_text.delta" && typeof parsed.delta === "string") {
+            if (parsed.delta) {
+              controller.enqueue(
+                encoder.encode(`data: ${JSON.stringify({ content: parsed.delta, thinking: "" })}\n\n`),
+              );
+            }
+            return;
           }
-          buffer += decoder.decode();
-          if (buffer.trim()) {
-            for (const line of buffer.split("\n")) emitResponsesLine(line);
+          if (type === "error" || type === "response.failed") {
+            const errMsg = parseResponsesStreamError(parsed);
+            if (errMsg) {
+              controller.enqueue(
+                encoder.encode(`data: ${JSON.stringify({ content: `\n\n${errMsg}`, thinking: "" })}\n\n`),
+              );
+            }
           }
-        } catch (err) {
-          controller.error(err);
-          return;
+        } catch {
+          // Ignore malformed or partial SSE frame.
         }
-        controller.close();
       },
-    });
+      signal,
+    );
 
     return new Response(stream, {
       headers: {
@@ -998,6 +1117,7 @@ export async function streamAiChat(
           "Content-Type": "application/json",
           Authorization: `Bearer ${target.apiKey}`,
         },
+        signal,
         body: JSON.stringify({
           model: target.model,
           messages: payloadMsgs,
@@ -1005,7 +1125,10 @@ export async function streamAiChat(
           max_completion_tokens: 1024,
         }),
       });
-    } catch {
+    } catch (err) {
+      if (isAbortError(err, signal)) {
+        return jsonErrorResponse("Solicitud cancelada.", 499);
+      }
       return jsonErrorResponse("No se pudo conectar con la API de OpenAI", 502);
     }
 
@@ -1014,58 +1137,31 @@ export async function streamAiChat(
       return jsonErrorResponse(friendlyOpenAiError(upstream.status, body), 502);
     }
 
-    const stream = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        if (!upstream.body) {
-          controller.close();
-          return;
-        }
-        const reader = upstream.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-
-        const emitOpenAiLine = (line: string) => {
-          const trimmed = line.trim();
-          if (!trimmed || !trimmed.startsWith("data:")) return;
-          const payloadStr = trimmed.slice(5).trim();
-          if (!payloadStr || payloadStr === "[DONE]") return;
-          try {
-            const parsed = JSON.parse(payloadStr) as {
-              choices?: Array<{ delta?: { content?: unknown } }>;
-            };
-            const rawDelta = parsed?.choices?.[0]?.delta?.content;
-            const content =
-              typeof rawDelta === "string" ? rawDelta : extractOpenAiContent(rawDelta);
-            if (content) {
-              controller.enqueue(
-                sseEncoder.encode(`data: ${JSON.stringify({ content, thinking: "" })}\n\n`),
-              );
-            }
-          } catch {
-            // Ignore malformed or partial SSE frame.
-          }
-        };
-
+    const stream = buildNormalizedSseStream(
+      upstream.body,
+      (line, controller, encoder) => {
+        const trimmed = line.trim();
+        if (!trimmed || !trimmed.startsWith("data:")) return;
+        const payloadStr = trimmed.slice(5).trim();
+        if (!payloadStr || payloadStr === "[DONE]") return;
         try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split("\n");
-            buffer = lines.pop() ?? "";
-            for (const line of lines) emitOpenAiLine(line);
+          const parsed = JSON.parse(payloadStr) as {
+            choices?: Array<{ delta?: { content?: unknown } }>;
+          };
+          const rawDelta = parsed?.choices?.[0]?.delta?.content;
+          const content =
+            typeof rawDelta === "string" ? rawDelta : extractOpenAiContent(rawDelta);
+          if (content) {
+            controller.enqueue(
+              encoder.encode(`data: ${JSON.stringify({ content, thinking: "" })}\n\n`),
+            );
           }
-          buffer += decoder.decode();
-          if (buffer.trim()) {
-            for (const line of buffer.split("\n")) emitOpenAiLine(line);
-          }
-        } catch (err) {
-          controller.error(err);
-          return;
+        } catch {
+          // Ignore malformed or partial SSE frame.
         }
-        controller.close();
       },
-    });
+      signal,
+    );
 
     return new Response(stream, {
       headers: {
@@ -1085,6 +1181,7 @@ export async function streamAiChat(
     upstream = await fetchImpl(`${target.baseUrl}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal,
       body: JSON.stringify({
         model: target.model,
         stream: true,
@@ -1096,7 +1193,10 @@ export async function streamAiChat(
         },
       }),
     });
-  } catch {
+  } catch (err) {
+    if (isAbortError(err, signal)) {
+      return jsonErrorResponse("Solicitud cancelada.", 499);
+    }
     return jsonErrorResponse("No se pudo conectar con Ollama", 502);
   }
 
@@ -1108,55 +1208,28 @@ export async function streamAiChat(
     );
   }
 
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      if (!upstream.body) {
-        controller.close();
-        return;
-      }
-      const reader = upstream.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-
-      const emitOllamaLine = (line: string) => {
-        const trimmed = line.trim();
-        if (!trimmed) return;
-        try {
-          const parsed = JSON.parse(trimmed) as {
-            message?: { content?: string; thinking?: string };
-          };
-          const content = parsed.message?.content ?? "";
-          const thinking = parsed.message?.thinking ?? "";
-          if (content || thinking) {
-            controller.enqueue(
-              sseEncoder.encode(`data: ${JSON.stringify({ content, thinking })}\n\n`),
-            );
-          }
-        } catch {
-          // Ignore malformed NDJSON line.
-        }
-      };
-
+  const stream = buildNormalizedSseStream(
+    upstream.body,
+    (line, controller, encoder) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
       try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
-          buffer = lines.pop() ?? "";
-          for (const line of lines) emitOllamaLine(line);
+        const parsed = JSON.parse(trimmed) as {
+          message?: { content?: string; thinking?: string };
+        };
+        const content = parsed.message?.content ?? "";
+        const thinking = parsed.message?.thinking ?? "";
+        if (content || thinking) {
+          controller.enqueue(
+            encoder.encode(`data: ${JSON.stringify({ content, thinking })}\n\n`),
+          );
         }
-        buffer += decoder.decode();
-        if (buffer.trim()) {
-          for (const line of buffer.split("\n")) emitOllamaLine(line);
-        }
-      } catch (err) {
-        controller.error(err);
-        return;
+      } catch {
+        // Ignore malformed NDJSON line.
       }
-      controller.close();
     },
-  });
+    signal,
+  );
 
   return new Response(stream, {
     headers: {

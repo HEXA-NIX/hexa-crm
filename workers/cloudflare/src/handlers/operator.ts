@@ -1,9 +1,14 @@
 import type { ProductInput } from "../../../../src/lib/types";
 import {
   bearerToken,
+  collectAllKeysetPages,
+  decodeCursor,
+  encodeCursor,
   errorResponse,
   HttpError,
   json,
+  type PaginatedResult,
+  parseOperatorPagination,
   sha256Hex,
   tokenHash,
   verifyCredential,
@@ -118,19 +123,53 @@ async function centralMe(request: Request, env: Env): Promise<Response> {
   return json({ operator: operatorPayload(operator), company_id: operator.company_id });
 }
 
-async function operatorProductsGet(request: Request, env: Env): Promise<Response> {
-  const operator = await requireOperator(request, env);
+async function operatorProductsPage(
+  env: Env,
+  companyId: number,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<ReturnType<typeof mapProductRow>>> {
+  const decoded = decodeCursor<{ updated_at?: unknown; id?: unknown }>(cursor);
+  const clauses = ["company_id = ?"];
+  const params: unknown[] = [companyId];
+  if (decoded && typeof decoded.updated_at === "string" && Number.isInteger(Number(decoded.id))) {
+    clauses.push("(updated_at < ? OR (updated_at = ? AND id < ?))");
+    params.push(decoded.updated_at, decoded.updated_at, Number(decoded.id));
+  }
+  params.push(limit + 1);
   const rows = await env.DB.prepare(
     `SELECT id, sku, name, description, category, stock, min_stock, cost_cents, price_cents, vat_rate, active,
             publication_status, sales_policy, supplier_source_status, supply_status, supplier_last_verified_at,
             availability_eta, currency, condition_code, image_url, evidence, updated_at
      FROM products
-     WHERE company_id = ?
-     ORDER BY updated_at DESC, id DESC`,
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY updated_at DESC, id DESC
+     LIMIT ?`,
   )
-    .bind(operator.company_id)
+    .bind(...params)
     .all<Record<string, unknown>>();
-  return json({ data: rows.results.map(mapProductRow) });
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const items = slice.map(mapProductRow);
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({ updated_at: String(last.updated_at ?? ""), id: Number(last.id) })
+      : null;
+  return { items, next_cursor: nextCursor, has_more: hasMore };
+}
+
+async function operatorProductsGet(request: Request, env: Env, url: URL): Promise<Response> {
+  const operator = await requireOperator(request, env);
+  const pageArgs = parseOperatorPagination(url);
+  if (pageArgs.paginated) {
+    const page = await operatorProductsPage(env, operator.company_id, pageArgs.cursor, pageArgs.limit);
+    return json({ data: page.items, next_cursor: page.next_cursor, has_more: page.has_more });
+  }
+  const data = await collectAllKeysetPages((cursor, limit) =>
+    operatorProductsPage(env, operator.company_id, cursor, limit),
+  );
+  return json({ data });
 }
 
 async function operatorProductsPost(request: Request, env: Env): Promise<Response> {
@@ -165,14 +204,50 @@ async function operatorProductsPost(request: Request, env: Env): Promise<Respons
   }
 }
 
-async function operatorCustomersGet(request: Request, env: Env): Promise<Response> {
-  const operator = await requireOperator(request, env);
+async function operatorCustomersPage(
+  env: Env,
+  companyId: number,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<Record<string, unknown>>> {
+  const decoded = decodeCursor<{ created_at?: unknown; id?: unknown }>(cursor);
+  const clauses = ["company_id = ?"];
+  const params: unknown[] = [companyId];
+  if (decoded && typeof decoded.created_at === "string" && Number.isInteger(Number(decoded.id))) {
+    clauses.push("(created_at < ? OR (created_at = ? AND id < ?))");
+    params.push(decoded.created_at, decoded.created_at, Number(decoded.id));
+  }
+  params.push(limit + 1);
   const rows = await env.DB.prepare(
-    "SELECT id, name, email, phone, nif, notes, created_at FROM customers WHERE company_id = ? ORDER BY created_at DESC, id DESC",
+    `SELECT id, name, email, phone, nif, notes, created_at
+     FROM customers
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY created_at DESC, id DESC
+     LIMIT ?`,
   )
-    .bind(operator.company_id)
-    .all();
-  return json({ data: rows.results });
+    .bind(...params)
+    .all<Record<string, unknown>>();
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({ created_at: String(last.created_at ?? ""), id: Number(last.id) })
+      : null;
+  return { items: slice, next_cursor: nextCursor, has_more: hasMore };
+}
+
+async function operatorCustomersGet(request: Request, env: Env, url: URL): Promise<Response> {
+  const operator = await requireOperator(request, env);
+  const pageArgs = parseOperatorPagination(url);
+  if (pageArgs.paginated) {
+    const page = await operatorCustomersPage(env, operator.company_id, pageArgs.cursor, pageArgs.limit);
+    return json({ data: page.items, next_cursor: page.next_cursor, has_more: page.has_more });
+  }
+  const data = await collectAllKeysetPages((cursor, limit) =>
+    operatorCustomersPage(env, operator.company_id, cursor, limit),
+  );
+  return json({ data });
 }
 
 async function operatorCustomersPost(request: Request, env: Env): Promise<Response> {
@@ -216,18 +291,51 @@ async function operatorCustomersPost(request: Request, env: Env): Promise<Respon
   return json(row, 201);
 }
 
-async function operatorSalesGet(request: Request, env: Env): Promise<Response> {
-  const operator = await requireOperator(request, env);
+async function operatorSalesPage(
+  env: Env,
+  companyId: number,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<Record<string, unknown>>> {
+  const decoded = decodeCursor<{ sold_at?: unknown; id?: unknown }>(cursor);
+  const clauses = ["s.company_id = ?"];
+  const params: unknown[] = [companyId];
+  if (decoded && typeof decoded.sold_at === "string" && Number.isInteger(Number(decoded.id))) {
+    clauses.push("(s.sold_at < ? OR (s.sold_at = ? AND s.id < ?))");
+    params.push(decoded.sold_at, decoded.sold_at, Number(decoded.id));
+  }
+  params.push(limit + 1);
   const rows = await env.DB.prepare(
     `SELECT s.id, s.number, s.sold_at, s.subtotal_cents, s.vat_cents, s.total_cents, s.status, c.name AS customer_name
      FROM sales s
      LEFT JOIN customers c ON c.id = s.customer_id
-     WHERE s.company_id = ?
-     ORDER BY s.sold_at DESC, s.id DESC`,
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY s.sold_at DESC, s.id DESC
+     LIMIT ?`,
   )
-    .bind(operator.company_id)
-    .all();
-  return json({ data: rows.results });
+    .bind(...params)
+    .all<Record<string, unknown>>();
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({ sold_at: String(last.sold_at ?? ""), id: Number(last.id) })
+      : null;
+  return { items: slice, next_cursor: nextCursor, has_more: hasMore };
+}
+
+async function operatorSalesGet(request: Request, env: Env, url: URL): Promise<Response> {
+  const operator = await requireOperator(request, env);
+  const pageArgs = parseOperatorPagination(url);
+  if (pageArgs.paginated) {
+    const page = await operatorSalesPage(env, operator.company_id, pageArgs.cursor, pageArgs.limit);
+    return json({ data: page.items, next_cursor: page.next_cursor, has_more: page.has_more });
+  }
+  const data = await collectAllKeysetPages((cursor, limit) =>
+    operatorSalesPage(env, operator.company_id, cursor, limit),
+  );
+  return json({ data });
 }
 
 async function operatorSalesPost(request: Request, env: Env): Promise<Response> {
@@ -304,11 +412,11 @@ export async function handleOperatorRequest(
   try {
     if (pathname === "/api/v1/operator/login" && method === "POST") return await centralLogin(request, env);
     if (pathname === "/api/v1/operator/me" && method === "GET") return await centralMe(request, env);
-    if (pathname === "/api/v1/operator/products" && method === "GET") return await operatorProductsGet(request, env);
+    if (pathname === "/api/v1/operator/products" && method === "GET") return await operatorProductsGet(request, env, url);
     if (pathname === "/api/v1/operator/products" && method === "POST") return await operatorProductsPost(request, env);
-    if (pathname === "/api/v1/operator/customers" && method === "GET") return await operatorCustomersGet(request, env);
+    if (pathname === "/api/v1/operator/customers" && method === "GET") return await operatorCustomersGet(request, env, url);
     if (pathname === "/api/v1/operator/customers" && method === "POST") return await operatorCustomersPost(request, env);
-    if (pathname === "/api/v1/operator/sales" && method === "GET") return await operatorSalesGet(request, env);
+    if (pathname === "/api/v1/operator/sales" && method === "GET") return await operatorSalesGet(request, env, url);
     if (pathname === "/api/v1/operator/sales" && method === "POST") return await operatorSalesPost(request, env);
     if (pathname === "/api/v1/operator/dashboard" && method === "GET") return await operatorDashboardGet(request, env);
     return null;

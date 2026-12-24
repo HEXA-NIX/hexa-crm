@@ -24,13 +24,19 @@ import {
   bearerToken,
   canUserAccessCompany,
   chunkArray,
+  collectAllKeysetPages,
   companiesVisibleToUser,
+  decodeCursor,
+  encodeCursor,
   formatCompanyRow,
   generateTemporaryPassword,
   hashCredential,
   HttpError,
   json,
+  MAX_PAGE_LIMIT,
+  type PaginatedResult,
   parseJsonArray,
+  parsePaginationArgs,
   permanentPasswordError,
   pickDefaultCompanyId,
   publicUser,
@@ -80,19 +86,71 @@ export const AUTH_COMPANIES_COMMANDS = new Set([
   "restore_backup",
 ]);
 
+const COMPANY_COLUMNS = `id, code, legal_name, trade_name, nif, kind, entity_type,
+  address, postal_code, city, province, country, email, phone, logo_data_url, active, created_at`;
+
+const COMPANY_LITE_COLUMNS = `id, code, legal_name, trade_name, nif, kind, entity_type,
+  address, postal_code, city, province, country, email, phone, active, created_at`;
+
+async function queryPagedById<T extends Record<string, unknown>>(
+  buildStatement: (afterId: number, limit: number) => D1PreparedStatement,
+): Promise<T[]> {
+  const all: T[] = [];
+  let afterId = 0;
+  while (true) {
+    const page = await buildStatement(afterId, MAX_PAGE_LIMIT).all<T>();
+    all.push(...page.results);
+    if (page.results.length < MAX_PAGE_LIMIT) break;
+    const nextId = Number(page.results[page.results.length - 1]?.id ?? 0);
+    if (!Number.isFinite(nextId) || nextId <= afterId) break;
+    afterId = nextId;
+  }
+  return all;
+}
+
+async function loadActiveCompaniesPaged(
+  env: Env,
+  columns = COMPANY_COLUMNS,
+): Promise<CompanyRow[]> {
+  return queryPagedById<CompanyRow>((afterId, limit) =>
+    env.DB.prepare(
+      `SELECT ${columns} FROM companies WHERE active = 1 AND id > ? ORDER BY id ASC LIMIT ?`,
+    ).bind(afterId, limit),
+  );
+}
+
+async function loadUserCompanyMembershipsPaged(
+  env: Env,
+  userId: number,
+): Promise<{ company_id: number; user_id: number; role: UserRole }[]> {
+  const all: { company_id: number; user_id: number; role: UserRole }[] = [];
+  let afterCompanyId = 0;
+  while (true) {
+    const page = await env.DB.prepare(
+      "SELECT company_id, user_id, role FROM company_members WHERE user_id = ? AND company_id > ? ORDER BY company_id ASC LIMIT ?",
+    )
+      .bind(userId, afterCompanyId, MAX_PAGE_LIMIT)
+      .all<{ company_id: number; user_id: number; role: UserRole }>();
+    all.push(...page.results);
+    if (page.results.length < MAX_PAGE_LIMIT) break;
+    const nextId = Number(page.results[page.results.length - 1]?.company_id ?? 0);
+    if (!Number.isFinite(nextId) || nextId <= afterCompanyId) break;
+    afterCompanyId = nextId;
+  }
+  return all;
+}
+
 async function loadVisibleCompanies(
   env: Env,
   user: { id: number; is_master?: boolean | number },
   includeAll = false,
 ): Promise<Company[]> {
   const [compRows, memberRows] = await Promise.all([
-    env.DB.prepare("SELECT * FROM companies WHERE active = 1 ORDER BY id").all<CompanyRow>(),
-    env.DB.prepare("SELECT company_id, user_id, role FROM company_members WHERE user_id = ?")
-      .bind(user.id)
-      .all<{ company_id: number; user_id: number; role: UserRole }>(),
+    loadActiveCompaniesPaged(env, COMPANY_COLUMNS),
+    loadUserCompanyMembershipsPaged(env, user.id),
   ]);
-  const companies = compRows.results.map(formatCompanyRow);
-  const members: CompanyMember[] = memberRows.results.map((m) => ({
+  const companies = compRows.map(formatCompanyRow);
+  const members: CompanyMember[] = memberRows.map((m) => ({
     company_id: Number(m.company_id),
     user_id: Number(m.user_id),
     role: m.role,
@@ -166,16 +224,32 @@ async function fetchProjectIdsForUsers(
   if (!userIds.length) return result;
   for (const chunk of chunkArray(userIds, 50)) {
     const placeholders = chunk.map(() => "?").join(",");
-    const rows = await env.DB.prepare(
-      `SELECT user_id, project_id FROM project_client_access WHERE user_id IN (${placeholders})`,
-    )
-      .bind(...chunk)
-      .all<{ user_id: number; project_id: number }>();
-    for (const row of rows.results) {
-      const uid = Number(row.user_id);
-      const list = result.get(uid) ?? [];
-      list.push(Number(row.project_id));
-      result.set(uid, list);
+    let afterUserId = 0;
+    let afterProjectId = 0;
+    while (true) {
+      const rows = await env.DB.prepare(
+        `SELECT user_id, project_id
+         FROM project_client_access
+         WHERE user_id IN (${placeholders})
+           AND (user_id > ? OR (user_id = ? AND project_id > ?))
+         ORDER BY user_id ASC, project_id ASC
+         LIMIT ?`,
+      )
+        .bind(...chunk, afterUserId, afterUserId, afterProjectId, MAX_PAGE_LIMIT)
+        .all<{ user_id: number; project_id: number }>();
+      for (const row of rows.results) {
+        const uid = Number(row.user_id);
+        const list = result.get(uid) ?? [];
+        list.push(Number(row.project_id));
+        result.set(uid, list);
+      }
+      if (rows.results.length < MAX_PAGE_LIMIT) break;
+      const last = rows.results[rows.results.length - 1]!;
+      const nextUid = Number(last.user_id);
+      const nextPid = Number(last.project_id);
+      if (nextUid === afterUserId && nextPid <= afterProjectId) break;
+      afterUserId = nextUid;
+      afterProjectId = nextPid;
     }
   }
   return result;
@@ -565,6 +639,24 @@ export async function exportCompanyBackup(
   env: Env,
   companyId: number,
 ): Promise<BackupEnvelope> {
+  const loadSettingsPaged = async () => {
+    const all: Record<string, unknown>[] = [];
+    let afterKey = "";
+    while (true) {
+      const page = await env.DB.prepare(
+        "SELECT key, value FROM settings WHERE (key LIKE ? OR key = 'whatsapp_webhook_trace') AND key > ? ORDER BY key ASC LIMIT ?",
+      )
+        .bind(`company:${companyId}:%`, afterKey, MAX_PAGE_LIMIT)
+        .all<Record<string, unknown>>();
+      all.push(...page.results);
+      if (page.results.length < MAX_PAGE_LIMIT) break;
+      const nextKey = String(page.results[page.results.length - 1]?.key ?? "");
+      if (!nextKey || nextKey <= afterKey) break;
+      afterKey = nextKey;
+    }
+    return all;
+  };
+
   const [
     products,
     customers,
@@ -578,49 +670,128 @@ export async function exportCompanyBackup(
     workProjects,
     workItems,
   ] = await Promise.all([
-    env.DB.prepare("SELECT * FROM products WHERE company_id = ? ORDER BY id").bind(companyId).all(),
-    env.DB.prepare("SELECT * FROM customers WHERE company_id = ? ORDER BY id").bind(companyId).all(),
-    env.DB.prepare("SELECT * FROM sales WHERE company_id = ? ORDER BY id").bind(companyId).all(),
-    env.DB.prepare(
-      "SELECT sl.* FROM sale_lines sl JOIN sales s ON s.id = sl.sale_id WHERE s.company_id = ? ORDER BY sl.id",
-    )
-      .bind(companyId)
-      .all(),
-    env.DB.prepare("SELECT * FROM cash_movements WHERE company_id = ? ORDER BY id").bind(companyId).all(),
-    env.DB.prepare("SELECT * FROM stock_movements WHERE company_id = ? ORDER BY id").bind(companyId).all(),
-    env.DB.prepare("SELECT key, value FROM settings WHERE key LIKE ? OR key = 'whatsapp_webhook_trace' ORDER BY key")
-      .bind(`company:${companyId}:%`)
-      .all(),
-    env.DB.prepare(
-      `SELECT u.id, u.username, u.display_name, u.phone, u.avatar_data_url, u.role, u.active, u.created_at,
-              u.must_change_password, u.temp_password_issued_at, u.is_master
-       FROM users u
-       INNER JOIN company_members cm ON cm.user_id = u.id
-       WHERE cm.company_id = ?
-       ORDER BY u.id`,
-    )
-      .bind(companyId)
-      .all(),
-    env.DB.prepare("SELECT * FROM work_categories WHERE company_id = ? ORDER BY id").bind(companyId).all(),
-    env.DB.prepare("SELECT * FROM work_projects WHERE company_id = ? OR task_company_id = ? ORDER BY id")
-      .bind(companyId, companyId)
-      .all(),
-    env.DB.prepare("SELECT * FROM work_items WHERE company_id = ? ORDER BY id").bind(companyId).all(),
+    queryPagedById((afterId, limit) =>
+      env.DB.prepare(
+        `SELECT id, company_id, sku, name, description, category, stock, min_stock,
+                cost_cents, price_cents, vat_rate, active, supplier_name, supplier_contact,
+                supplier_email, supplier_phone, fulfillment_mode, stock_location, condition_code,
+                publication_status, sales_policy, supplier_source_status, supply_status,
+                supplier_last_verified_at, availability_eta, currency, image_url, evidence,
+                created_at, updated_at
+         FROM products
+         WHERE company_id = ? AND id > ?
+         ORDER BY id ASC
+         LIMIT ?`,
+      ).bind(companyId, afterId, limit),
+    ),
+    queryPagedById((afterId, limit) =>
+      env.DB.prepare(
+        `SELECT id, company_id, name, email, phone, nif, notes, created_at
+         FROM customers
+         WHERE company_id = ? AND id > ?
+         ORDER BY id ASC
+         LIMIT ?`,
+      ).bind(companyId, afterId, limit),
+    ),
+    queryPagedById((afterId, limit) =>
+      env.DB.prepare(
+        `SELECT id, company_id, customer_id, number, sold_at, subtotal_cents,
+                vat_cents, total_cents, refunded_cents, notes, status
+         FROM sales
+         WHERE company_id = ? AND id > ?
+         ORDER BY id ASC
+         LIMIT ?`,
+      ).bind(companyId, afterId, limit),
+    ),
+    queryPagedById((afterId, limit) =>
+      env.DB.prepare(
+        `SELECT sl.id, sl.sale_id, sl.product_id, sl.qty, sl.returned_qty, sl.unit_price_cents,
+                sl.vat_rate, sl.line_base_cents, sl.line_vat_cents, sl.line_total_cents
+         FROM sale_lines sl
+         JOIN sales s ON s.id = sl.sale_id
+         WHERE s.company_id = ? AND sl.id > ?
+         ORDER BY sl.id ASC
+         LIMIT ?`,
+      ).bind(companyId, afterId, limit),
+    ),
+    queryPagedById((afterId, limit) =>
+      env.DB.prepare(
+        `SELECT id, company_id, project_id, kind, amount_cents, category, description, sale_id, occurred_at
+         FROM cash_movements
+         WHERE company_id = ? AND id > ?
+         ORDER BY id ASC
+         LIMIT ?`,
+      ).bind(companyId, afterId, limit),
+    ),
+    queryPagedById((afterId, limit) =>
+      env.DB.prepare(
+        `SELECT id, company_id, product_id, delta, reason, ref_type, ref_id, created_at
+         FROM stock_movements
+         WHERE company_id = ? AND id > ?
+         ORDER BY id ASC
+         LIMIT ?`,
+      ).bind(companyId, afterId, limit),
+    ),
+    loadSettingsPaged(),
+    queryPagedById((afterId, limit) =>
+      env.DB.prepare(
+        `SELECT u.id, u.username, u.display_name, u.phone, u.avatar_data_url, u.role, u.active,
+                u.created_at, u.must_change_password, u.temp_password_issued_at, u.is_master
+         FROM users u
+         INNER JOIN company_members cm ON cm.user_id = u.id
+         WHERE cm.company_id = ? AND u.id > ?
+         ORDER BY u.id ASC
+         LIMIT ?`,
+      ).bind(companyId, afterId, limit),
+    ),
+    queryPagedById((afterId, limit) =>
+      env.DB.prepare(
+        `SELECT id, company_id, name, normalized_name, color, archived_at, created_at, updated_at
+         FROM work_categories
+         WHERE company_id = ? AND id > ?
+         ORDER BY id ASC
+         LIMIT ?`,
+      ).bind(companyId, afterId, limit),
+    ),
+    queryPagedById((afterId, limit) =>
+      env.DB.prepare(
+        `SELECT id, uid, company_id, project_type, client_company_id, task_company_id, customer_id,
+                value_cents, monthly_estimate_cents, revenue_target_date, documents, requests,
+                prd, tech_stack, brief, management, logo_data_url, name, description, status,
+                start_date, target_date, created_by, created_at, updated_at
+         FROM work_projects
+         WHERE (company_id = ? OR task_company_id = ?) AND id > ?
+         ORDER BY id ASC
+         LIMIT ?`,
+      ).bind(companyId, companyId, afterId, limit),
+    ),
+    queryPagedById((afterId, limit) =>
+      env.DB.prepare(
+        `SELECT id, company_id, parent_id, category_id, project_id, assignee_id, created_by,
+                title, description, type, status, priority, start_date, due_date, sort_order,
+                source_type, source_key, source_href, completed_at, review_messages,
+                created_at, updated_at
+         FROM work_items
+         WHERE company_id = ? AND id > ?
+         ORDER BY id ASC
+         LIMIT ?`,
+      ).bind(companyId, afterId, limit),
+    ),
   ]);
 
   const backup = await createBackupEnvelope({
     backend: "d1",
-    products: products.results,
-    customers: customers.results,
-    sales: sales.results,
-    sale_lines: saleLines.results,
-    cash_movements: cashMovements.results,
-    stock_movements: stockMovements.results,
-    settings: settings.results,
-    users: users.results,
-    work_categories: workCategories.results,
-    work_projects: workProjects.results,
-    work_items: workItems.results,
+    products,
+    customers,
+    sales,
+    sale_lines: saleLines,
+    cash_movements: cashMovements,
+    stock_movements: stockMovements,
+    settings,
+    users,
+    work_categories: workCategories,
+    work_projects: workProjects,
+    work_items: workItems,
   });
 
   await writeSetting(env.DB, companyId, "last_backup_at", backup.created_at);
@@ -660,16 +831,22 @@ export async function handleAuthCompaniesRpc(ctx: RpcContext): Promise<Response 
       }
 
       const [compRows, memberRows] = await Promise.all([
-        env.DB.prepare("SELECT * FROM companies WHERE active = 1 ORDER BY id").all<CompanyRow>(),
-        env.DB.prepare(
-          "SELECT c.* FROM companies c JOIN company_members m ON m.company_id=c.id WHERE m.user_id=? AND c.active=1 ORDER BY c.id",
-        )
-          .bind(user.id)
-          .all<CompanyRow>(),
+        loadActiveCompaniesPaged(env, COMPANY_LITE_COLUMNS),
+        queryPagedById<CompanyRow>((afterId, limit) =>
+          env.DB.prepare(
+            `SELECT c.id, c.code, c.legal_name, c.trade_name, c.nif, c.kind, c.entity_type,
+                    c.address, c.postal_code, c.city, c.province, c.country, c.email, c.phone, c.active, c.created_at
+             FROM companies c
+             JOIN company_members m ON m.company_id = c.id
+             WHERE m.user_id = ? AND c.active = 1 AND c.id > ?
+             ORDER BY c.id ASC
+             LIMIT ?`,
+          ).bind(user.id, afterId, limit),
+        ),
       ]);
 
-      const allCompanies = compRows.results.map(formatCompanyRow);
-      const memberCompanies = memberRows.results.map(formatCompanyRow);
+      const allCompanies = compRows.map(formatCompanyRow);
+      const memberCompanies = memberRows.map(formatCompanyRow);
       const accessible = memberCompanies;
       let activeCompanyId = pickDefaultCompanyId(accessible);
       if (activeCompanyId == null && user.is_master) {
@@ -704,12 +881,8 @@ export async function handleAuthCompaniesRpc(ctx: RpcContext): Promise<Response 
 
     case "session_me": {
       if (!session) return json(null);
-      const memberRows = await env.DB.prepare(
-        "SELECT company_id FROM company_members WHERE user_id = ? ORDER BY company_id",
-      )
-        .bind(session.rawUser.id)
-        .all<{ company_id: number }>();
-      const companyIds = memberRows.results.map((r) => Number(r.company_id));
+      const memberRows = await loadUserCompanyMembershipsPaged(env, Number(session.rawUser.id));
+      const companyIds = memberRows.map((r) => Number(r.company_id));
       let projectIds: number[] | undefined;
       if (session.rawUser.role === "cliente") {
         const accessMap = await fetchProjectIdsForUsers(env, [Number(session.rawUser.id)]);
@@ -730,7 +903,19 @@ export async function handleAuthCompaniesRpc(ctx: RpcContext): Promise<Response 
       if (includeAll && !session.rawUser.is_master) {
         throw new HttpError("Solo un perfil maestro puede ver todos los tenants", 403);
       }
-      return json(await loadVisibleCompanies(env, session.rawUser, includeAll));
+      const visible = await loadVisibleCompanies(env, session.rawUser, includeAll);
+      const pageArgs = parsePaginationArgs(args);
+      if (!pageArgs.paginated) {
+        return json(visible);
+      }
+      const decoded = decodeCursor<{ id?: unknown }>(pageArgs.cursor);
+      const afterId = decoded && Number.isInteger(Number(decoded.id)) ? Number(decoded.id) : 0;
+      const filtered = afterId > 0 ? visible.filter((c) => c.id > afterId) : visible;
+      const items = filtered.slice(0, pageArgs.limit);
+      const hasMore = filtered.length > pageArgs.limit;
+      const nextCursor =
+        hasMore && items.length > 0 ? encodeCursor({ id: items[items.length - 1]!.id }) : null;
+      return json({ items, next_cursor: nextCursor, has_more: hasMore } satisfies PaginatedResult<Company>);
     }
 
     case "get_active_company": {
@@ -913,12 +1098,17 @@ export async function handleAuthCompaniesRpc(ctx: RpcContext): Promise<Response 
       const allSales: { company_id: number; total_cents: number; status: string }[] = [];
       for (const chunk of chunkArray(visibleIds, 50)) {
         const placeholders = chunk.map(() => "?").join(",");
-        const rows = await env.DB.prepare(
-          `SELECT company_id, total_cents, status FROM sales WHERE company_id IN (${placeholders})`,
-        )
-          .bind(...chunk)
-          .all<{ company_id: number; total_cents: number; status: string }>();
-        for (const r of rows.results) {
+        const rows = await queryPagedById<{ id: number; company_id: number; total_cents: number; status: string }>(
+          (afterId, limit) =>
+            env.DB.prepare(
+              `SELECT id, company_id, total_cents, status
+               FROM sales
+               WHERE company_id IN (${placeholders}) AND id > ?
+               ORDER BY id ASC
+               LIMIT ?`,
+            ).bind(...chunk, afterId, limit),
+        );
+        for (const r of rows) {
           allSales.push({
             company_id: Number(r.company_id),
             total_cents: Number(r.total_cents ?? 0),
@@ -999,31 +1189,55 @@ export async function handleAuthCompaniesRpc(ctx: RpcContext): Promise<Response 
     case "list_users": {
       requireAdmin(session.rawUser);
       const companyId = await requireActiveCompany(env, session.rawUser, session.token);
-      const userRows = session.rawUser.is_master
-        ? await env.DB.prepare(
-            `SELECT id, username, display_name, phone, avatar_data_url, role, active, created_at,
-                    must_change_password, temp_password_issued_at, is_master
-             FROM users
-             ORDER BY id ASC`,
-          ).all<UserRow>()
-        : await env.DB.prepare(
-            `SELECT u.id, u.username, u.display_name, u.phone, u.avatar_data_url, u.role, u.active, u.created_at,
-                    u.must_change_password, u.temp_password_issued_at, u.is_master
-             FROM users u
-             INNER JOIN company_members cm ON cm.user_id = u.id AND cm.company_id = ?
-             ORDER BY u.id ASC`,
-          )
-            .bind(companyId)
-            .all<UserRow>();
+      const pageArgs = parsePaginationArgs(args);
 
-      const projectMap = await fetchProjectIdsForUsers(
-        env,
-        userRows.results.map((u) => Number(u.id)),
-      );
-      const out: AuthUser[] = userRows.results.map((u) =>
-        publicUser(u, undefined, projectMap.get(Number(u.id)) ?? []),
-      );
-      return json(out);
+      const fetchUsersPage = async (
+        cursor: string | null,
+        limit: number,
+      ): Promise<PaginatedResult<AuthUser>> => {
+        const decoded = decodeCursor<{ id?: unknown }>(cursor);
+        const afterId = decoded && Number.isInteger(Number(decoded.id)) ? Number(decoded.id) : 0;
+        const rows = session.rawUser.is_master
+          ? await env.DB.prepare(
+              `SELECT id, username, display_name, phone, avatar_data_url, role, active, created_at,
+                      must_change_password, temp_password_issued_at, is_master
+               FROM users
+               WHERE id > ?
+               ORDER BY id ASC
+               LIMIT ?`,
+            )
+              .bind(afterId, limit + 1)
+              .all<UserRow>()
+          : await env.DB.prepare(
+              `SELECT u.id, u.username, u.display_name, u.phone, u.avatar_data_url, u.role, u.active, u.created_at,
+                      u.must_change_password, u.temp_password_issued_at, u.is_master
+               FROM users u
+               INNER JOIN company_members cm ON cm.user_id = u.id AND cm.company_id = ?
+               WHERE u.id > ?
+               ORDER BY u.id ASC
+               LIMIT ?`,
+            )
+              .bind(companyId, afterId, limit + 1)
+              .all<UserRow>();
+
+        const hasMore = rows.results.length > limit;
+        const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+        const projectMap = await fetchProjectIdsForUsers(
+          env,
+          slice.map((u) => Number(u.id)),
+        );
+        const items: AuthUser[] = slice.map((u) =>
+          publicUser(u, undefined, projectMap.get(Number(u.id)) ?? []),
+        );
+        const nextCursor =
+          hasMore && slice.length > 0 ? encodeCursor({ id: Number(slice[slice.length - 1]!.id) }) : null;
+        return { items, next_cursor: nextCursor, has_more: hasMore };
+      };
+
+      if (pageArgs.paginated) {
+        return json(await fetchUsersPage(pageArgs.cursor, pageArgs.limit));
+      }
+      return json(await collectAllKeysetPages(fetchUsersPage));
     }
 
     case "upsert_user": {
@@ -1071,13 +1285,16 @@ export async function handleAuthCompaniesRpc(ctx: RpcContext): Promise<Response 
           throw new HttpError("Selecciona al menos una empresa", 400);
         }
         if (session.rawUser.is_master) {
-          const allActive = await env.DB.prepare("SELECT id FROM companies WHERE active = 1").all<{ id: number }>();
-          actorAvailableIds = allActive.results.map((r) => Number(r.id));
+          const allActive = await queryPagedById<{ id: number }>((afterId, limit) =>
+            env.DB.prepare("SELECT id FROM companies WHERE active = 1 AND id > ? ORDER BY id ASC LIMIT ?").bind(
+              afterId,
+              limit,
+            ),
+          );
+          actorAvailableIds = allActive.map((r) => Number(r.id));
         } else {
-          const avail = await env.DB.prepare("SELECT company_id FROM company_members WHERE user_id = ?")
-            .bind(session.rawUser.id)
-            .all<{ company_id: number }>();
-          actorAvailableIds = avail.results.map((r) => Number(r.company_id));
+          const avail = await loadUserCompanyMembershipsPaged(env, Number(session.rawUser.id));
+          actorAvailableIds = avail.map((r) => Number(r.company_id));
         }
         if (requestedCompanyIds.some((cid) => !actorAvailableIds.includes(cid))) {
           throw new HttpError("No puedes asignar una empresa a la que no tienes acceso", 403);
@@ -1104,10 +1321,8 @@ export async function handleAuthCompaniesRpc(ctx: RpcContext): Promise<Response 
           .first<UserRow & { pin_hash: string }>();
         if (!target) throw new HttpError("Usuario no encontrado", 404);
 
-        const targetMemberships = await env.DB.prepare("SELECT company_id FROM company_members WHERE user_id = ?")
-          .bind(id)
-          .all<{ company_id: number }>();
-        const targetMemberIds = targetMemberships.results.map((r) => Number(r.company_id));
+        const targetMemberships = await loadUserCompanyMembershipsPaged(env, id);
+        const targetMemberIds = targetMemberships.map((r) => Number(r.company_id));
 
         const affectedCompanyIds = hasExplicitCompanyIds
           ? Array.from(
@@ -1412,12 +1627,71 @@ export async function handleAuthCompaniesRpc(ctx: RpcContext): Promise<Response 
     case "list_employees": {
       requireAdmin(session.rawUser);
       const companyId = await requireActiveCompany(env, session.rawUser, session.token);
-      const rows = await env.DB.prepare(
-        "SELECT * FROM employees WHERE company_id = ? ORDER BY status, last_name, first_name",
-      )
-        .bind(companyId)
-        .all<Record<string, unknown>>();
-      return json(rows.results.map(formatEmployeeRow));
+      const pageArgs = parsePaginationArgs(args);
+
+      const fetchEmployeesPage = async (
+        cursor: string | null,
+        limit: number,
+      ): Promise<PaginatedResult<Employee>> => {
+        const decoded = decodeCursor<{ status?: unknown; last_name?: unknown; first_name?: unknown; id?: unknown }>(cursor);
+        const clauses = ["company_id = ?"];
+        const params: unknown[] = [companyId];
+        if (
+          decoded &&
+          typeof decoded.status === "string" &&
+          typeof decoded.last_name === "string" &&
+          typeof decoded.first_name === "string" &&
+          Number.isInteger(Number(decoded.id))
+        ) {
+          clauses.push(
+            "(status > ? OR (status = ? AND (last_name > ? OR (last_name = ? AND (first_name > ? OR (first_name = ? AND id > ?))))))",
+          );
+          params.push(
+            decoded.status,
+            decoded.status,
+            decoded.last_name,
+            decoded.last_name,
+            decoded.first_name,
+            decoded.first_name,
+            Number(decoded.id),
+          );
+        }
+        params.push(limit + 1);
+        const rows = await env.DB.prepare(
+          `SELECT id, company_id, user_id, first_name, last_name, tax_id, social_security_number,
+                  email, phone, position, contract_type, work_schedule, collective_agreement,
+                  professional_group, start_date, end_date, annual_gross_cents, payments_per_year,
+                  iban, status, notes, documents, created_at, updated_at
+           FROM employees
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY status ASC, last_name ASC, first_name ASC, id ASC
+           LIMIT ?`,
+        )
+          .bind(...params)
+          .all<Record<string, unknown>>();
+        const hasMore = rows.results.length > limit;
+        const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+        const last = slice[slice.length - 1];
+        const nextCursor =
+          hasMore && last
+            ? encodeCursor({
+                status: String(last.status ?? ""),
+                last_name: String(last.last_name ?? ""),
+                first_name: String(last.first_name ?? ""),
+                id: Number(last.id),
+              })
+            : null;
+        return {
+          items: slice.map(formatEmployeeRow),
+          next_cursor: nextCursor,
+          has_more: hasMore,
+        };
+      };
+
+      if (pageArgs.paginated) {
+        return json(await fetchEmployeesPage(pageArgs.cursor, pageArgs.limit));
+      }
+      return json(await collectAllKeysetPages(fetchEmployeesPage));
     }
 
     case "upsert_employee": {
@@ -1532,14 +1806,53 @@ export async function handleAuthCompaniesRpc(ctx: RpcContext): Promise<Response 
       requireAdmin(session.rawUser);
       const companyId = await requireActiveCompany(env, session.rawUser, session.token);
       const employeeId = args.employee_id == null ? null : Number(args.employee_id);
-      const rows = employeeId
-        ? await env.DB.prepare("SELECT * FROM payrolls WHERE company_id = ? AND employee_id = ? ORDER BY period DESC")
-            .bind(companyId, employeeId)
-            .all<Record<string, unknown>>()
-        : await env.DB.prepare("SELECT * FROM payrolls WHERE company_id = ? ORDER BY period DESC")
-            .bind(companyId)
-            .all<Record<string, unknown>>();
-      return json(rows.results.map(formatPayrollRow));
+      const pageArgs = parsePaginationArgs(args);
+
+      const fetchPayrollsPage = async (
+        cursor: string | null,
+        limit: number,
+      ): Promise<PaginatedResult<Payroll>> => {
+        const decoded = decodeCursor<{ period?: unknown; id?: unknown }>(cursor);
+        const clauses = ["company_id = ?"];
+        const params: unknown[] = [companyId];
+        if (employeeId) {
+          clauses.push("employee_id = ?");
+          params.push(employeeId);
+        }
+        if (decoded && typeof decoded.period === "string" && Number.isInteger(Number(decoded.id))) {
+          clauses.push("(period < ? OR (period = ? AND id < ?))");
+          params.push(decoded.period, decoded.period, Number(decoded.id));
+        }
+        params.push(limit + 1);
+        const rows = await env.DB.prepare(
+          `SELECT id, company_id, employee_id, period, gross_cents, employee_ss_cents, irpf_cents,
+                  other_deductions_cents, net_cents, employer_ss_cents, total_cost_cents, status,
+                  document_name, document_url, paid_at, cash_movement_id, notes, created_at, updated_at
+           FROM payrolls
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY period DESC, id DESC
+           LIMIT ?`,
+        )
+          .bind(...params)
+          .all<Record<string, unknown>>();
+        const hasMore = rows.results.length > limit;
+        const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+        const last = slice[slice.length - 1];
+        const nextCursor =
+          hasMore && last
+            ? encodeCursor({ period: String(last.period ?? ""), id: Number(last.id) })
+            : null;
+        return {
+          items: slice.map(formatPayrollRow),
+          next_cursor: nextCursor,
+          has_more: hasMore,
+        };
+      };
+
+      if (pageArgs.paginated) {
+        return json(await fetchPayrollsPage(pageArgs.cursor, pageArgs.limit));
+      }
+      return json(await collectAllKeysetPages(fetchPayrollsPage));
     }
 
     case "upsert_payroll": {
@@ -1699,24 +2012,26 @@ export async function handleAuthCompaniesRpc(ctx: RpcContext): Promise<Response 
       ]);
       const defaultLocId = await ensureDefaultLocation(env, companyId);
       if (defaultLocId != null) {
-        const seededProducts = await env.DB.prepare(
-          "SELECT id, stock FROM products WHERE company_id = ? AND stock > 0",
-        )
-          .bind(companyId)
-          .all<{ id: number; stock: number }>();
-        if (seededProducts.results.length > 0) {
-          await env.DB.batch(
-            seededProducts.results.map((sp) =>
-              env.DB.prepare(
-                `INSERT INTO stock_balances (company_id, product_id, location_id, on_hand, reserved, blocked, incoming, available, updated_at)
-                 VALUES (?, ?, ?, ?, 0, 0, 0, ?, CURRENT_TIMESTAMP)
-                 ON CONFLICT(company_id, product_id, location_id) DO UPDATE SET
-                   on_hand = excluded.on_hand,
-                   available = excluded.available,
-                   updated_at = CURRENT_TIMESTAMP`,
-              ).bind(companyId, Number(sp.id), defaultLocId, Number(sp.stock), Number(sp.stock)),
-            ),
-          );
+        const seededProducts = await queryPagedById<{ id: number; stock: number }>((afterId, limit) =>
+          env.DB.prepare(
+            "SELECT id, stock FROM products WHERE company_id = ? AND stock > 0 AND id > ? ORDER BY id ASC LIMIT ?",
+          ).bind(companyId, afterId, limit),
+        );
+        if (seededProducts.length > 0) {
+          for (const batch of chunkArray(seededProducts, 50)) {
+            await env.DB.batch(
+              batch.map((sp) =>
+                env.DB.prepare(
+                  `INSERT INTO stock_balances (company_id, product_id, location_id, on_hand, reserved, blocked, incoming, available, updated_at)
+                   VALUES (?, ?, ?, ?, 0, 0, 0, ?, CURRENT_TIMESTAMP)
+                   ON CONFLICT(company_id, product_id, location_id) DO UPDATE SET
+                     on_hand = excluded.on_hand,
+                     available = excluded.available,
+                     updated_at = CURRENT_TIMESTAMP`,
+                ).bind(companyId, Number(sp.id), defaultLocId, Number(sp.stock), Number(sp.stock)),
+              ),
+            );
+          }
         }
       }
       return json(null);

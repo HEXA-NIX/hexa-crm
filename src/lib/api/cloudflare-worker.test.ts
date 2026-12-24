@@ -3,6 +3,10 @@ import { createHash } from "node:crypto";
 import { encryptOAuthPayload } from "../ai/oauth-crypto";
 import { clearOpenAiJwksCache } from "../ai/openai-oauth";
 import worker, { type D1Database, type D1PreparedStatement, type D1Result, type Env } from "../../../workers/cloudflare/src/index";
+import { remoteOperatorApi } from "./remote-operator";
+
+const _verifyGeneratedEnvCompatible: Cloudflare.Env extends Env ? true : never = true;
+void _verifyGeneratedEnvCompatible;
 
 type Row = Record<string, unknown>;
 
@@ -188,13 +192,40 @@ class FakeD1Database implements D1Database {
       const user = this.users.find((u) => u.username === params[0] && u.active === 1);
       return { results: user ? [user] : [], success: true, meta: {} };
     }
-    if (sql === "SELECT * FROM companies WHERE active = 1 ORDER BY id") {
-      return { results: this.companies.filter((c) => c.active === 1), success: true, meta: {} };
+    if (
+      sql.includes("FROM companies WHERE active = 1") &&
+      !sql.includes("JOIN company_members")
+    ) {
+      let rows = this.companies.filter((c) => c.active === 1).sort((a, b) => Number(a.id) - Number(b.id));
+      if (sql.includes("AND id > ?")) {
+        const afterId = Number(params[0]);
+        const limit = Number(params[1]);
+        rows = rows.filter((c) => Number(c.id) > afterId).slice(0, limit);
+      }
+      return { results: rows, success: true, meta: {} };
     }
-    if (sql.startsWith("SELECT c.* FROM companies c JOIN company_members m ON m.company_id=c.id WHERE m.user_id=?")) {
+    if (sql.startsWith("SELECT company_id, user_id, role FROM company_members WHERE user_id = ?")) {
+      const uid = Number(params[0]);
+      let rows = this.companyMembers
+        .filter((m) => Number(m.user_id) === uid)
+        .sort((a, b) => Number(a.company_id) - Number(b.company_id));
+      if (sql.includes("AND company_id > ?")) {
+        const afterCid = Number(params[1]);
+        const limit = Number(params[2]);
+        rows = rows.filter((m) => Number(m.company_id) > afterCid).slice(0, limit);
+      }
+      return { results: rows, success: true, meta: {} };
+    }
+    if (sql.includes("FROM companies c JOIN company_members m ON m.company_id = c.id WHERE m.user_id = ?") || sql.startsWith("SELECT c.* FROM companies c JOIN company_members m ON m.company_id=c.id WHERE m.user_id=?")) {
       const uid = Number(params[0]);
       const ids = new Set(this.companyMembers.filter((m) => m.user_id === uid).map((m) => m.company_id));
-      return { results: this.companies.filter((c) => ids.has(c.id) && c.active === 1), success: true, meta: {} };
+      let rows = this.companies.filter((c) => ids.has(c.id) && c.active === 1).sort((a, b) => Number(a.id) - Number(b.id));
+      if (sql.includes("AND c.id > ?")) {
+        const afterCid = Number(params[1]);
+        const limit = Number(params[2]);
+        rows = rows.filter((c) => Number(c.id) > afterCid).slice(0, limit);
+      }
+      return { results: rows, success: true, meta: {} };
     }
     if (sql.startsWith("DELETE FROM sessions WHERE datetime(expires_at) <= CURRENT_TIMESTAMP")) {
       const now = Date.now();
@@ -275,8 +306,18 @@ class FakeD1Database implements D1Database {
       const c = this.companies.find((row) => row.id === params[0]);
       return { results: c ? [{ trade_name: c.trade_name }] : [], success: true, meta: {} };
     }
-    if (sql === "SELECT key,value FROM settings") {
-      return { results: this.settings, success: true, meta: {} };
+    if (sql === "SELECT key,value FROM settings" || sql.startsWith("SELECT key, value FROM settings WHERE key > ?")) {
+      const sorted = [...this.settings].sort((a, b) => String(a.key).localeCompare(String(b.key)));
+      if (sql.includes("WHERE key > ?")) {
+        const afterKey = String(params[0] ?? "");
+        const limit = Number(params[1] ?? 100);
+        return {
+          results: sorted.filter((r) => String(r.key) > afterKey).slice(0, limit),
+          success: true,
+          meta: {},
+        };
+      }
+      return { results: sorted, success: true, meta: {} };
     }
     if (sql.startsWith("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")) {
       const key = String(params[0]);
@@ -356,7 +397,7 @@ class FakeD1Database implements D1Database {
         meta: {},
       };
     }
-    if (sql.includes("FROM cash_movements WHERE company_id = ?")) {
+    if (sql.includes("AS balance") && sql.includes("FROM cash_movements WHERE company_id = ?")) {
       const cid = Number(params[0]);
       const balance = this.cashMovements
         .filter((m) => m.company_id === cid)
@@ -367,7 +408,10 @@ class FakeD1Database implements D1Database {
         );
       return { results: [{ balance }], success: true, meta: {} };
     }
-    if (sql.startsWith("SELECT * FROM products WHERE company_id = ?") || sql.startsWith("SELECT id, sku, name, description, category")) {
+    if (
+      (sql.includes("FROM products") && sql.includes("WHERE company_id = ?")) &&
+      !sql.includes("WHERE id = ? AND company_id = ?")
+    ) {
       const cid = Number(params[0]);
       let rows = this.products.filter((p) => p.company_id === cid);
       if (sql.includes("AND active = 1")) {
@@ -376,55 +420,159 @@ class FakeD1Database implements D1Database {
       if (sql.includes("AND stock <= min_stock")) {
         rows = rows.filter((p) => Number(p.stock) <= Number(p.min_stock));
       }
+      if (sql.includes("ORDER BY name COLLATE NOCASE ASC, id ASC")) {
+        rows = [...rows].sort((a, b) => {
+          const cmp = String(a.name ?? "").localeCompare(String(b.name ?? ""), undefined, { sensitivity: "accent" });
+          return cmp !== 0 ? cmp : Number(a.id) - Number(b.id);
+        });
+        let pIdx = 1;
+        if (sql.includes("name COLLATE NOCASE > ?")) {
+          const curName = String(params[pIdx++] ?? "");
+          pIdx++;
+          const curId = Number(params[pIdx++] ?? 0);
+          rows = rows.filter((r) => {
+            const cmp = String(r.name ?? "").localeCompare(curName, undefined, { sensitivity: "accent" });
+            return cmp > 0 || (cmp === 0 && Number(r.id) > curId);
+          });
+        }
+        const limit = Number(params[pIdx] ?? 100);
+        rows = rows.slice(0, limit);
+      } else if (sql.includes("ORDER BY updated_at DESC, id DESC")) {
+        rows = [...rows].sort((a, b) => {
+          const cmp = String(b.updated_at ?? "").localeCompare(String(a.updated_at ?? ""));
+          return cmp !== 0 ? cmp : Number(b.id) - Number(a.id);
+        });
+        let pIdx = 1;
+        if (sql.includes("updated_at < ?")) {
+          const curUpdated = String(params[pIdx++] ?? "");
+          pIdx++;
+          const curId = Number(params[pIdx++] ?? 0);
+          rows = rows.filter((r) => {
+            const u = String(r.updated_at ?? "");
+            return u < curUpdated || (u === curUpdated && Number(r.id) < curId);
+          });
+        }
+        const limit = Number(params[pIdx] ?? 100);
+        rows = rows.slice(0, limit);
+      } else if (sql.includes("AND id > ?")) {
+        const afterId = Number(params[1] ?? 0);
+        const limit = Number(params[2] ?? 100);
+        rows = rows.filter((r) => Number(r.id) > afterId).sort((a, b) => Number(a.id) - Number(b.id)).slice(0, limit);
+      }
       return { results: rows, success: true, meta: {} };
     }
-    if (sql.startsWith("SELECT * FROM suppliers WHERE company_id = ?")) {
+    if (sql.includes("FROM suppliers WHERE company_id = ?")) {
       const cid = Number(params[0]);
-      return { results: this.suppliers.filter((s) => s.company_id === cid), success: true, meta: {} };
+      let rows = this.suppliers
+        .filter((s) => s.company_id === cid)
+        .sort((a, b) => String(a.name ?? "").localeCompare(String(b.name ?? "")) || Number(a.id) - Number(b.id));
+      let pIdx = 1;
+      if (sql.includes("name COLLATE NOCASE > ?")) {
+        const curName = String(params[pIdx++] ?? "");
+        pIdx++;
+        const curId = Number(params[pIdx++] ?? 0);
+        rows = rows.filter((r) => {
+          const cmp = String(r.name ?? "").localeCompare(curName);
+          return cmp > 0 || (cmp === 0 && Number(r.id) > curId);
+        });
+      }
+      const limit = Number(params[pIdx] ?? 100);
+      return { results: rows.slice(0, limit), success: true, meta: {} };
     }
-    if (sql.startsWith("SELECT * FROM warehouses WHERE company_id = ?")) {
+    if (sql.includes("FROM warehouses WHERE company_id = ?") && !sql.includes("code = 'WH-MAIN'")) {
       const cid = Number(params[0]);
-      return { results: this.warehouses.filter((w) => w.company_id === cid), success: true, meta: {} };
+      let rows = this.warehouses.filter((w) => w.company_id === cid);
+      const limit = Number(params[params.length - 1] ?? 100);
+      if (sql.includes("is_default < ?")) {
+        const curDef = Number(params[1]);
+        const curName = String(params[3]);
+        const curId = Number(params[5]);
+        rows = rows.filter((r) => Number(r.is_default ?? 0) < curDef || (Number(r.is_default ?? 0) === curDef && (String(r.name ?? "") > curName || (String(r.name ?? "") === curName && Number(r.id) > curId))));
+      }
+      return { results: rows.slice(0, limit), success: true, meta: {} };
     }
-    if (sql.startsWith("SELECT * FROM stock_locations WHERE company_id = ?")) {
+    if (sql.includes("FROM stock_locations WHERE company_id = ?") && !sql.includes("is_default = 1") && !sql.includes("code = 'LOC-MAIN'")) {
       const cid = Number(params[0]);
-      return { results: this.stockLocations.filter((l) => l.company_id === cid), success: true, meta: {} };
+      let rows = this.stockLocations.filter((l) => l.company_id === cid);
+      const limit = Number(params[params.length - 1] ?? 100);
+      return { results: rows.slice(0, limit), success: true, meta: {} };
     }
-    if (sql.startsWith("SELECT sb.*, sl.name AS location_name")) {
+    if (sql.includes("FROM stock_balances sb")) {
       const cid = Number(params[0]);
-      return {
-        results: this.stockBalances
-          .filter((b) => b.company_id === cid)
-          .map((b) => {
-            const loc = this.stockLocations.find((l) => l.id === b.location_id);
-            return { ...b, location_name: loc?.name ?? "", warehouse_id: loc?.warehouse_id ?? null };
-          }),
-        success: true,
-        meta: {},
-      };
+      let rows = this.stockBalances
+        .filter((b) => b.company_id === cid)
+        .map((b) => {
+          const loc = this.stockLocations.find((l) => l.id === b.location_id);
+          return { ...b, location_name: loc?.name ?? "", warehouse_id: loc?.warehouse_id ?? null };
+        });
+      const limit = Number(params[params.length - 1] ?? 100);
+      return { results: rows.slice(0, limit), success: true, meta: {} };
     }
-    if (sql.startsWith("SELECT im.*, p.sku AS product_sku")) {
+    if (sql.includes("FROM inventory_movements im")) {
       const cid = Number(params[0]);
-      return {
-        results: this.inventoryMovements
-          .filter((m) => m.company_id === cid)
-          .map((m) => {
-            const prod = this.products.find((p) => p.id === m.product_id);
-            const fromLoc = this.stockLocations.find((l) => l.id === m.from_location_id);
-            const toLoc = this.stockLocations.find((l) => l.id === m.to_location_id);
-            const actor = this.users.find((u) => u.id === m.actor_id);
-            return {
-              ...m,
-              product_sku: prod?.sku ?? "",
-              product_name: prod?.name ?? "",
-              from_location_name: fromLoc?.name ?? null,
-              to_location_name: toLoc?.name ?? null,
-              created_by_name: actor?.display_name ?? null,
-            };
-          }),
-        success: true,
-        meta: {},
-      };
+      let rows = this.inventoryMovements
+        .filter((m) => m.company_id === cid)
+        .map((m) => {
+          const prod = this.products.find((p) => p.id === m.product_id);
+          const fromLoc = this.stockLocations.find((l) => l.id === m.from_location_id);
+          const toLoc = this.stockLocations.find((l) => l.id === m.to_location_id);
+          const actor = this.users.find((u) => u.id === m.actor_id);
+          return {
+            ...m,
+            product_sku: prod?.sku ?? "",
+            product_name: prod?.name ?? "",
+            from_location_name: fromLoc?.name ?? null,
+            to_location_name: toLoc?.name ?? null,
+            created_by_name: actor?.display_name ?? null,
+          };
+        });
+      const limit = Number(params[params.length - 1] ?? 100);
+      return { results: rows.slice(0, limit), success: true, meta: {} };
+    }
+    if (sql.includes("FROM customers WHERE company_id = ?")) {
+      const cid = Number(params[0]);
+      let rows = this.customers.filter((c) => Number(c.company_id) === cid);
+      if (sql.includes("ORDER BY name COLLATE NOCASE ASC, id ASC")) {
+        rows = [...rows].sort((a, b) => String(a.name ?? "").localeCompare(String(b.name ?? "")) || Number(a.id) - Number(b.id));
+        let pIdx = 1;
+        if (sql.includes("name COLLATE NOCASE > ?")) {
+          const curName = String(params[pIdx++] ?? "");
+          pIdx++;
+          const curId = Number(params[pIdx++] ?? 0);
+          rows = rows.filter((r) => String(r.name ?? "") > curName || (String(r.name ?? "") === curName && Number(r.id) > curId));
+        }
+        rows = rows.slice(0, Number(params[pIdx] ?? 100));
+      } else if (sql.includes("ORDER BY created_at DESC, id DESC")) {
+        rows = [...rows].sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")) || Number(b.id) - Number(a.id));
+        let pIdx = 1;
+        if (sql.includes("created_at < ?")) {
+          const curCreated = String(params[pIdx++] ?? "");
+          pIdx++;
+          const curId = Number(params[pIdx++] ?? 0);
+          rows = rows.filter((r) => String(r.created_at ?? "") < curCreated || (String(r.created_at ?? "") === curCreated && Number(r.id) < curId));
+        }
+        rows = rows.slice(0, Number(params[pIdx] ?? 100));
+      }
+      return { results: rows, success: true, meta: {} };
+    }
+    if (sql.includes("FROM cash_movements cm")) {
+      const cid = Number(params[0]);
+      let rows = this.cashMovements
+        .filter((m) => Number(m.company_id) === cid)
+        .map((m): Row => {
+          const sale = this.sales.find((s) => s.id === m.sale_id);
+          return { ...m, sale_number: sale?.number ?? null };
+        })
+        .sort((a, b) => String(b.occurred_at ?? "").localeCompare(String(a.occurred_at ?? "")) || Number(b.id) - Number(a.id));
+      let pIdx = 1;
+      if (sql.includes("cm.occurred_at < ?")) {
+        const curOcc = String(params[pIdx++] ?? "");
+        pIdx++;
+        const curId = Number(params[pIdx++] ?? 0);
+        rows = rows.filter((r) => String(r.occurred_at ?? "") < curOcc || (String(r.occurred_at ?? "") === curOcc && Number(r.id) < curId));
+      }
+      rows = rows.slice(0, Number(params[pIdx] ?? 100));
+      return { results: rows, success: true, meta: {} };
     }
     if (sql.startsWith("INSERT INTO products (")) {
       const id = ++this.nextId;
@@ -541,24 +689,45 @@ class FakeD1Database implements D1Database {
       });
       return { results: [], success: true, meta: { last_row_id: id, changes: 1 } };
     }
-    if (sql.startsWith("SELECT s.*, c.name AS customer_name FROM sales s") || sql.startsWith("SELECT s.*, c.name customer_name FROM sales s")) {
+    if (
+      sql.includes("FROM sales s LEFT JOIN customers c")
+    ) {
       const hasSaleId = sql.includes("WHERE s.id = ? AND s.company_id = ?");
-      const rows = this.sales
+      let rows = this.sales
         .filter((s) => (hasSaleId ? s.id === Number(params[0]) && s.company_id === Number(params[1]) : s.company_id === Number(params[0])))
-        .map((s) => {
+        .map((s): Row => {
           const cust = this.customers.find((c) => c.id === s.customer_id);
           return { ...s, customer_name: cust?.name ?? null };
         });
+      if (!hasSaleId && sql.includes("ORDER BY s.sold_at DESC")) {
+        rows = [...rows].sort((a, b) => String(b.sold_at ?? "").localeCompare(String(a.sold_at ?? "")) || Number(b.id) - Number(a.id));
+        let pIdx = 1;
+        if (sql.includes("s.sold_at < ?")) {
+          const curSoldAt = String(params[pIdx++] ?? "");
+          pIdx++;
+          const curId = Number(params[pIdx++] ?? 0);
+          rows = rows.filter((r) => String(r.sold_at ?? "") < curSoldAt || (String(r.sold_at ?? "") === curSoldAt && Number(r.id) < curId));
+        }
+        if (sql.includes("LIMIT ?")) {
+          rows = rows.slice(0, Number(params[pIdx] ?? 100));
+        }
+      }
       return { results: rows, success: true, meta: {} };
     }
-    if (sql.startsWith("SELECT sl.*, p.name AS product_name FROM sale_lines sl")) {
+    if (sql.includes("FROM sale_lines sl JOIN products p ON p.id = sl.product_id")) {
       const sid = Number(params[0]);
-      const rows = this.saleLines
+      let rows = this.saleLines
         .filter((sl) => sl.sale_id === sid)
-        .map((sl) => {
+        .map((sl): Row => {
           const prod = this.products.find((p) => p.id === sl.product_id);
           return { ...sl, product_name: prod?.name ?? "" };
-        });
+        })
+        .sort((a, b) => Number(a.id) - Number(b.id));
+      if (sql.includes("sl.id > ?")) {
+        const afterId = Number(params[1] ?? 0);
+        const limit = Number(params[2] ?? 100);
+        rows = rows.filter((r) => Number(r.id) > afterId).slice(0, limit);
+      }
       return { results: rows, success: true, meta: {} };
     }
     if (sql.startsWith("SELECT payload_hash, response_json FROM idempotency_keys")) {
@@ -1831,6 +2000,295 @@ describe("Cloudflare Worker D1 inventory & operator contract (Issue #89)", () =>
       expect(discAdmin.status).toBe(200);
       expect(db.openaiOAuthConnections).toHaveLength(1);
       expect(Number(db.openaiOAuthConnections[0].user_id)).toBe(2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("supports empty-company D1 HTTP 200 responses, multi-page cursor pagination without duplicates/omissions, and >50 MB logical dataset paging", async () => {
+    const db = new FakeD1Database();
+    const env = makeEnv(db);
+
+    const loginRes = await rpcCall(env, "login", { username: "admin", pin: "1234" });
+    expect(loginRes.status).toBe(200);
+    const { token } = (await loginRes.json()) as { token: string };
+
+    // 1. Empty company (company 2) returns HTTP 200 with empty arrays & empty paginated envelopes (distinct from 500/501)
+    const switchEmpty = await rpcCall(env, "set_active_company", { company_id: 2 }, token);
+    expect(switchEmpty.status).toBe(200);
+    for (const cmd of [
+      "list_products",
+      "list_customers",
+      "list_sales",
+      "list_cash_movements",
+      "list_suppliers",
+      "list_warehouses",
+      "list_stock_locations",
+      "list_stock_balances",
+      "list_inventory_movements",
+    ]) {
+      const legacyRes = await rpcCall(env, cmd, {}, token);
+      expect(legacyRes.status).toBe(200);
+      expect(await legacyRes.json()).toEqual([]);
+
+      const pagedRes = await rpcCall(env, cmd, { paginated: true, limit: 25 }, token);
+      expect(pagedRes.status).toBe(200);
+      expect(await pagedRes.json()).toEqual({ items: [], next_cursor: null, has_more: false });
+    }
+    const emptyOp = await worker.fetch(
+      new Request("https://crm.nix-0.com/api/v1/operator/products?limit=10", {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      env,
+    );
+    expect(emptyOp.status).toBe(200);
+    expect(await emptyOp.json()).toEqual({ data: [], next_cursor: null, has_more: false });
+
+    // 2. Multi-page cursor pagination on company 1 with zero duplicates, zero omissions, and tenant isolation
+    const switchMain = await rpcCall(env, "set_active_company", { company_id: 1 }, token);
+    expect(switchMain.status).toBe(200);
+
+    // Seed additional products, customers, sales, and cash movements for company 1 AND company 2
+    for (let i = 1; i <= 5; i++) {
+      db.products.push({
+        id: 200 + i,
+        company_id: 1,
+        sku: `PAG-${i}`,
+        name: `Artículo Paginado ${String(i).padStart(2, "0")}`,
+        description: "",
+        category: "Test",
+        stock: i,
+        min_stock: 1,
+        cost_cents: 100,
+        price_cents: 250,
+        vat_rate: 21,
+        active: 1,
+        publication_status: "published",
+        sales_policy: "own_stock",
+        supplier_source_status: "not_applicable",
+        supply_status: "not_applicable",
+        created_at: `2026-02-0${i}T00:00:00Z`,
+        updated_at: `2026-02-0${i}T00:00:00Z`,
+      });
+      db.customers.push({
+        id: 300 + i,
+        company_id: 1,
+        name: `Cliente Paginado ${String(i).padStart(2, "0")}`,
+        email: `c${i}@test`,
+        phone: "",
+        nif: "",
+        notes: "",
+        created_at: `2026-02-0${i}T00:00:00Z`,
+      });
+      db.sales.push({
+        id: 400 + i,
+        company_id: 1,
+        customer_id: 60,
+        number: `V2026-000${i}`,
+        sold_at: `2026-02-0${i}T12:00:00Z`,
+        subtotal_cents: 100,
+        vat_cents: 21,
+        total_cents: 121,
+        refunded_cents: 0,
+        notes: "",
+        status: "completed",
+      });
+      db.cashMovements.push({
+        id: 500 + i,
+        company_id: 1,
+        project_id: null,
+        kind: "income",
+        amount_cents: 121,
+        category: "ventas",
+        description: `Mov ${i}`,
+        sale_id: 400 + i,
+        occurred_at: `2026-02-0${i}T12:00:00Z`,
+      });
+    }
+    // Add company 2 rows that MUST NOT leak into company 1 pages
+    db.products.push({
+      id: 999,
+      company_id: 2,
+      sku: "ISO-999",
+      name: "Producto Ajeno",
+      description: "",
+      category: "Test",
+      stock: 1,
+      min_stock: 0,
+      cost_cents: 100,
+      price_cents: 200,
+      vat_rate: 21,
+      active: 1,
+      publication_status: "published",
+      sales_policy: "own_stock",
+      supplier_source_status: "not_applicable",
+      supply_status: "not_applicable",
+      created_at: "2026-03-01T00:00:00Z",
+      updated_at: "2026-03-01T00:00:00Z",
+    });
+
+    for (const [cmd, expectedCount] of [
+      ["list_products", 6],
+      ["list_customers", 6],
+      ["list_sales", 5],
+      ["list_cash_movements", 5],
+    ] as const) {
+      const seenIds: number[] = [];
+      let cursor: string | null = null;
+      let pages = 0;
+      do {
+        const res = await rpcCall(
+          env,
+          cmd,
+          cursor ? { paginated: true, limit: 2, cursor } : { paginated: true, limit: 2 },
+          token,
+        );
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          items: { id: number; company_id?: number }[];
+          next_cursor: string | null;
+          has_more: boolean;
+        };
+        expect(body.items.length).toBeLessThanOrEqual(2);
+        for (const item of body.items) {
+          expect(item.company_id).toBe(1);
+          seenIds.push(item.id);
+        }
+        pages += 1;
+        cursor = body.has_more ? body.next_cursor : null;
+      } while (cursor);
+      expect(pages).toBeGreaterThanOrEqual(3);
+      expect(seenIds).toHaveLength(expectedCount);
+      expect(new Set(seenIds).size).toBe(expectedCount);
+      expect(seenIds).not.toContain(999);
+    }
+
+    // 3. Operator REST auto-pagination via remoteOperatorApi (2 items per page)
+    const opFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const targetUrl = new URL(String(input));
+      // Override limit=100 to 2 to verify multi-page cursor traversal end-to-end against Worker
+      targetUrl.searchParams.set("limit", "2");
+      return worker.fetch(new Request(targetUrl.toString(), init), env);
+    }) as typeof fetch;
+
+    const opProducts = await remoteOperatorApi.products(
+      { endpoint: "https://crm.nix-0.com", tenantCode: "HEXA" },
+      token,
+      opFetch,
+    );
+    expect(opProducts).toHaveLength(6);
+    expect(new Set(opProducts.map((p) => p.id)).size).toBe(6);
+    expect(opProducts.some((p) => p.id === 999)).toBe(false);
+
+    const opCustomers = await remoteOperatorApi.customers(
+      { endpoint: "https://crm.nix-0.com", tenantCode: "HEXA" },
+      token,
+      opFetch,
+    );
+    expect(opCustomers).toHaveLength(6);
+    expect(new Set(opCustomers.map((c) => c.id)).size).toBe(6);
+
+    const opSales = await remoteOperatorApi.sales(
+      { endpoint: "https://crm.nix-0.com", tenantCode: "HEXA" },
+      token,
+      opFetch,
+    );
+    expect(opSales).toHaveLength(5);
+    expect(new Set(opSales.map((s) => s.id)).size).toBe(5);
+
+    // 4. Logical >50 MB dataset pagination safety: 60 products x 1 MB description (>60 MB total),
+    //    each page of 10 items stays ~10 MB (well below Worker 50 MB / 128 MB isolate limits)
+    const db50 = new FakeD1Database();
+    db50.products = [];
+    const oneMbChunk = "X".repeat(1024 * 1024);
+    for (let i = 1; i <= 60; i++) {
+      db50.products.push({
+        id: 1000 + i,
+        company_id: 1,
+        sku: `BIG-${String(i).padStart(3, "0")}`,
+        name: `Producto Grande ${String(i).padStart(3, "0")}`,
+        description: oneMbChunk,
+        category: "Volumen",
+        stock: 1,
+        min_stock: 0,
+        cost_cents: 100,
+        price_cents: 200,
+        vat_rate: 21,
+        active: 1,
+        publication_status: "published",
+        sales_policy: "own_stock",
+        supplier_source_status: "not_applicable",
+        supply_status: "not_applicable",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+      });
+    }
+    const env50 = makeEnv(db50);
+    const login50 = (await (await rpcCall(env50, "login", { username: "admin", pin: "1234" })).json()) as {
+      token: string;
+    };
+    let cursor50: string | null = null;
+    let totalCollected = 0;
+    const seen50 = new Set<number>();
+    do {
+      const pageRes = await rpcCall(
+        env50,
+        "list_products",
+        cursor50 ? { paginated: true, limit: 10, cursor: cursor50 } : { paginated: true, limit: 10 },
+        login50.token,
+      );
+      expect(pageRes.status).toBe(200);
+      const rawText = await pageRes.text();
+      expect(rawText.length).toBeLessThan(15 * 1024 * 1024);
+      const page = JSON.parse(rawText) as {
+        items: { id: number }[];
+        next_cursor: string | null;
+        has_more: boolean;
+      };
+      expect(page.items).toHaveLength(10);
+      for (const item of page.items) seen50.add(item.id);
+      totalCollected += page.items.length;
+      cursor50 = page.has_more ? page.next_cursor : null;
+    } while (cursor50);
+    expect(totalCollected).toBe(60);
+    expect(seen50.size).toBe(60);
+  });
+
+  it("propagates Request.signal to outbound AI fetches and handles AbortError cleanly", async () => {
+    const db = new FakeD1Database();
+    const env: Env = { ...makeEnv(db), OPENAI_API_KEY: "sk-test-abort" };
+    const loginRes = await rpcCall(env, "login", { username: "admin", pin: "1234" });
+    const { token } = (await loginRes.json()) as { token: string };
+
+    const originalFetch = globalThis.fetch;
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        capturedSignal = init?.signal ?? undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+        });
+      }) as typeof fetch;
+
+      const controller = new AbortController();
+      const streamPromise = worker.fetch(
+        new Request("https://crm.nix-0.com/api/ai/stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ messages: [{ role: "user", content: "Hola" }] }),
+          signal: controller.signal,
+        }),
+        env,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      controller.abort();
+      const res = await streamPromise;
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(res.status).toBe(499);
     } finally {
       globalThis.fetch = originalFetch;
     }

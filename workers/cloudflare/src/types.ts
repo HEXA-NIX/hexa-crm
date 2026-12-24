@@ -1,3 +1,4 @@
+/// <reference path="../worker-configuration.d.ts" />
 import type {
   AiProvider,
   AuthUser as SharedAuthUser,
@@ -47,10 +48,12 @@ export interface ExecutionContext {
   passThroughOnException(): void;
 }
 
-export interface Env {
+export type GeneratedCloudflareEnv = Omit<Cloudflare.Env, "DB" | "ASSETS" | "DATA_BACKEND">;
+
+export interface Env extends GeneratedCloudflareEnv {
   DB: D1Database;
   ASSETS: Fetcher;
-  DATA_BACKEND?: string;
+  DATA_BACKEND?: Cloudflare.Env["DATA_BACKEND"] | (string & {});
   HEXA_MASTER_ENCRYPTION_KEY?: string;
   OPENAI_OAUTH_ENCRYPTION_KEY?: string;
   STRIPE_ENCRYPTION_KEY?: string;

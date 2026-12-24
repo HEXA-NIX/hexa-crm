@@ -206,7 +206,7 @@
         });
 
         if (!response.ok) {
-          const errData = await response.json().catch(() => ({}));
+          const errData = (await response.json().catch(() => ({}))) as { error?: string };
           throw new Error(errData.error || `HTTP error! status: ${response.status}`);
         }
 

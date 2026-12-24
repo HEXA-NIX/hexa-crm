@@ -29,7 +29,7 @@ export const POST: RequestHandler = async ({ request }) => {
       await ensureDbInitialized();
     }
 
-    const { cmd, args } = await request.json();
+    const { cmd, args } = (await request.json()) as { cmd?: string; args?: Record<string, any> };
     const authHeader = request.headers.get("Authorization");
     let token: string | null = null;
     if (authHeader && authHeader.startsWith("Bearer ")) {

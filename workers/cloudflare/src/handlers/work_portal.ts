@@ -29,10 +29,16 @@ import type {
 import {
   canUserAccessCompany,
   chunkArray,
+  collectAllKeysetPages,
+  decodeCursor,
+  encodeCursor,
   hex,
   HttpError,
+  MAX_PAGE_LIMIT,
+  type PaginatedResult,
   parseJsonArray,
   parseJsonObject,
+  parsePaginationArgs,
   requireActiveCompany,
   requireAdmin,
   requireAdminCategoryManagement,
@@ -45,7 +51,12 @@ import {
   gowaStatus,
   normalizeWhatsAppPhone,
 } from "../lib/gowa";
-import type { D1Database, Env, RpcContext } from "../types";
+import type { D1Database, D1PreparedStatement, Env, RpcContext } from "../types";
+
+const WORK_PROJECT_COLUMNS = `id, uid, company_id, project_type, client_company_id, task_company_id,
+  customer_id, value_cents, monthly_estimate_cents, revenue_target_date, documents, requests,
+  prd, tech_stack, brief, management, logo_data_url, name, description, status,
+  start_date, target_date, created_by, created_at, updated_at`;
 
 export const WORK_PORTAL_COMMANDS: ReadonlySet<string> = new Set([
   "list_work_projects",
@@ -140,24 +151,37 @@ async function attachProjectRevenueMilestones(
 
   for (const chunk of chunkArray(ownerCompanyIds, 50)) {
     const placeholders = chunk.map(() => "?").join(", ");
-    const rows = await db
-      .prepare(
-        `SELECT id, project_id, amount_cents, target_month
-         FROM work_project_revenue_milestones
-         WHERE company_id IN (${placeholders})
-         ORDER BY target_month, id`,
-      )
-      .bind(...chunk)
-      .all<{ id: number; project_id: number; amount_cents: number; target_month: string }>();
-    for (const row of rows.results) {
-      const pid = Number(row.project_id);
-      const entries = byProject.get(pid) ?? [];
-      entries.push({
-        id: Number(row.id),
-        amount_cents: Number(row.amount_cents),
-        target_month: String(row.target_month),
-      });
-      byProject.set(pid, entries);
+    let afterMonth = "";
+    let afterId = 0;
+    while (true) {
+      const rows = await db
+        .prepare(
+          `SELECT id, project_id, amount_cents, target_month
+           FROM work_project_revenue_milestones
+           WHERE company_id IN (${placeholders})
+             AND (target_month > ? OR (target_month = ? AND id > ?))
+           ORDER BY target_month ASC, id ASC
+           LIMIT ?`,
+        )
+        .bind(...chunk, afterMonth, afterMonth, afterId, MAX_PAGE_LIMIT)
+        .all<{ id: number; project_id: number; amount_cents: number; target_month: string }>();
+      for (const row of rows.results) {
+        const pid = Number(row.project_id);
+        const entries = byProject.get(pid) ?? [];
+        entries.push({
+          id: Number(row.id),
+          amount_cents: Number(row.amount_cents),
+          target_month: String(row.target_month),
+        });
+        byProject.set(pid, entries);
+      }
+      if (rows.results.length < MAX_PAGE_LIMIT) break;
+      const last = rows.results[rows.results.length - 1]!;
+      const nextMonth = String(last.target_month ?? "");
+      const nextId = Number(last.id ?? 0);
+      if (nextMonth === afterMonth && nextId <= afterId) break;
+      afterMonth = nextMonth;
+      afterId = nextId;
     }
   }
 
@@ -236,7 +260,10 @@ function formatWorkItem(row: Record<string, unknown>): WorkItem {
 
 const WORK_ITEM_SELECT = `
   SELECT
-    wi.*,
+    wi.id, wi.company_id, wi.parent_id, wi.category_id, wi.project_id, wi.assignee_id,
+    wi.created_by, wi.title, wi.description, wi.type, wi.status, wi.priority, wi.start_date,
+    wi.due_date, wi.sort_order, wi.source_type, wi.source_key, wi.source_href,
+    wi.completed_at, wi.review_messages, wi.created_at, wi.updated_at,
     COALESCE(wi.assignee_id, parent.assignee_id) AS effective_assignee_id,
     COALESCE(wi.due_date, parent.due_date) AS effective_due_date,
     wc.name AS category_name,
@@ -312,11 +339,14 @@ async function rollupParentWorkItemStatus(
     .run();
 }
 
-async function listWorkProjects(
+async function listWorkProjectsPage(
   env: Env,
   companyId: number,
-  statusFilter?: string,
-): Promise<WorkProject[]> {
+  statusFilter: string | undefined,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<WorkProject>> {
+  const decoded = decodeCursor<{ created_at?: unknown; id?: unknown }>(cursor);
   const clauses = ["(company_id = ? OR task_company_id = ?)"];
   const params: unknown[] = [companyId, companyId];
   const trimmedStatus = statusFilter?.trim();
@@ -324,14 +354,28 @@ async function listWorkProjects(
     clauses.push("status = ?");
     params.push(trimmedStatus);
   }
+  if (decoded && typeof decoded.created_at === "string" && Number.isInteger(Number(decoded.id))) {
+    clauses.push("(created_at < ? OR (created_at = ? AND id < ?))");
+    params.push(decoded.created_at, decoded.created_at, Number(decoded.id));
+  }
+  params.push(limit + 1);
   const rows = await env.DB.prepare(
-    `SELECT * FROM work_projects
+    `SELECT ${WORK_PROJECT_COLUMNS} FROM work_projects
      WHERE ${clauses.join(" AND ")}
-     ORDER BY created_at DESC, id DESC`,
+     ORDER BY created_at DESC, id DESC
+     LIMIT ?`,
   )
     .bind(...params)
     .all<Record<string, unknown>>();
-  return attachProjectRevenueMilestones(env.DB, rows.results.map(formatWorkProject));
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const items = await attachProjectRevenueMilestones(env.DB, slice.map(formatWorkProject));
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({ created_at: String(last.created_at ?? ""), id: Number(last.id) })
+      : null;
+  return { items, next_cursor: nextCursor, has_more: hasMore };
 }
 
 async function getWorkProject(
@@ -696,15 +740,25 @@ async function deleteProjectWorkItems(
     const toDeleteIds = new Set<number>();
     for (const chunk of chunkArray(cleanIds, 25)) {
       const placeholders = chunk.map(() => "?").join(", ");
-      const matched = await env.DB.prepare(
-        `SELECT id FROM work_items
-         WHERE project_id = ? AND company_id = ?
-           AND (id IN (${placeholders}) OR parent_id IN (${placeholders}))`,
-      )
-        .bind(projectId, taskCompanyId, ...chunk, ...chunk)
-        .all<{ id: number }>();
-      for (const row of matched.results) {
-        toDeleteIds.add(Number(row.id));
+      let afterId = 0;
+      while (true) {
+        const matched = await env.DB.prepare(
+          `SELECT id FROM work_items
+           WHERE project_id = ? AND company_id = ?
+             AND (id IN (${placeholders}) OR parent_id IN (${placeholders}))
+             AND id > ?
+           ORDER BY id ASC
+           LIMIT ?`,
+        )
+          .bind(projectId, taskCompanyId, ...chunk, ...chunk, afterId, MAX_PAGE_LIMIT)
+          .all<{ id: number }>();
+        for (const row of matched.results) {
+          toDeleteIds.add(Number(row.id));
+        }
+        if (matched.results.length < MAX_PAGE_LIMIT) break;
+        const nextId = Number(matched.results[matched.results.length - 1]?.id ?? 0);
+        if (nextId <= afterId) break;
+        afterId = nextId;
       }
     }
 
@@ -735,11 +789,14 @@ async function deleteProjectWorkItems(
   return total;
 }
 
-async function listWorkItems(
+async function listWorkItemsPage(
   env: Env,
   companyId: number,
-  filters?: WorkItemFilters,
-): Promise<WorkItem[]> {
+  filters: WorkItemFilters | undefined,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<WorkItem>> {
+  const decoded = decodeCursor<{ sort_order?: unknown; created_at?: unknown; id?: unknown }>(cursor);
   let workCompanyId = companyId;
   if (typeof filters?.project_id === "number") {
     const proj = await env.DB.prepare(
@@ -801,31 +858,83 @@ async function listWorkItems(
     }
   }
 
+  if (
+    decoded &&
+    Number.isFinite(Number(decoded.sort_order)) &&
+    typeof decoded.created_at === "string" &&
+    Number.isInteger(Number(decoded.id))
+  ) {
+    const sortOrder = Number(decoded.sort_order);
+    clauses.push(
+      "(wi.sort_order > ? OR (wi.sort_order = ? AND (wi.created_at < ? OR (wi.created_at = ? AND wi.id < ?))))",
+    );
+    params.push(sortOrder, sortOrder, decoded.created_at, decoded.created_at, Number(decoded.id));
+  }
+
+  params.push(limit + 1);
   const rows = await env.DB.prepare(
     `${WORK_ITEM_SELECT}
      WHERE ${clauses.join(" AND ")}
-     ORDER BY wi.sort_order ASC, wi.created_at DESC`,
+     ORDER BY wi.sort_order ASC, wi.created_at DESC, wi.id DESC
+     LIMIT ?`,
   )
     .bind(...params)
     .all<Record<string, unknown>>();
-  return rows.results.map(formatWorkItem);
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({
+          sort_order: Number(last.sort_order ?? 0),
+          created_at: String(last.created_at ?? ""),
+          id: Number(last.id),
+        })
+      : null;
+  return {
+    items: slice.map(formatWorkItem),
+    next_cursor: nextCursor,
+    has_more: hasMore,
+  };
 }
 
-async function listWorkMembers(env: Env, companyId: number): Promise<WorkMember[]> {
+async function listWorkMembersPage(
+  env: Env,
+  companyId: number,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<WorkMember>> {
+  const decoded = decodeCursor<{ id?: unknown }>(cursor);
+  const clauses = ["cm.company_id = ?", "u.active = 1"];
+  const params: unknown[] = [companyId];
+  if (decoded && Number.isInteger(Number(decoded.id))) {
+    clauses.push("u.id > ?");
+    params.push(Number(decoded.id));
+  }
+  params.push(limit + 1);
   const rows = await env.DB.prepare(
     `SELECT u.id, u.display_name, cm.role
      FROM company_members cm
      JOIN users u ON cm.user_id = u.id
-     WHERE cm.company_id = ? AND u.active = 1
-     ORDER BY u.id ASC`,
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY u.id ASC
+     LIMIT ?`,
   )
-    .bind(companyId)
+    .bind(...params)
     .all<{ id: number; display_name: string; role: UserRole }>();
-  return rows.results.map((r) => ({
-    id: Number(r.id),
-    display_name: String(r.display_name),
-    role: r.role,
-  }));
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const last = slice[slice.length - 1];
+  const nextCursor = hasMore && last ? encodeCursor({ id: Number(last.id) }) : null;
+  return {
+    items: slice.map((r) => ({
+      id: Number(r.id),
+      display_name: String(r.display_name),
+      role: r.role,
+    })),
+    next_cursor: nextCursor,
+    has_more: hasMore,
+  };
 }
 
 async function upsertWorkItem(
@@ -1150,9 +1259,10 @@ async function submitTaskForClientValidation(
     `SELECT u.phone
      FROM project_client_access access
      INNER JOIN users u ON u.id = access.user_id AND u.active = 1
-     WHERE access.project_id = ? AND COALESCE(u.phone, '') <> ''`,
+     WHERE access.project_id = ? AND COALESCE(u.phone, '') <> ''
+     LIMIT ?`,
   )
-    .bind(Number(row.project_id))
+    .bind(Number(row.project_id), MAX_PAGE_LIMIT)
     .all<{ phone: string }>();
 
   const phones = Array.from(
@@ -1255,13 +1365,39 @@ async function archiveWorkItem(env: Env, companyId: number, id: number): Promise
   return fetchHydratedWorkItem(env.DB, id, companyId);
 }
 
-async function listWorkCategories(env: Env, companyId: number): Promise<WorkCategory[]> {
+async function listWorkCategoriesPage(
+  env: Env,
+  companyId: number,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<WorkCategory>> {
+  const decoded = decodeCursor<{ name?: unknown; id?: unknown }>(cursor);
+  const clauses = ["company_id = ?", "archived_at IS NULL"];
+  const params: unknown[] = [companyId];
+  if (decoded && typeof decoded.name === "string" && Number.isInteger(Number(decoded.id))) {
+    clauses.push("(name > ? OR (name = ? AND id > ?))");
+    params.push(decoded.name, decoded.name, Number(decoded.id));
+  }
+  params.push(limit + 1);
   const rows = await env.DB.prepare(
-    "SELECT * FROM work_categories WHERE company_id = ? AND archived_at IS NULL ORDER BY name ASC",
+    `SELECT id, company_id, name, normalized_name, color, archived_at, created_at, updated_at
+     FROM work_categories
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY name ASC, id ASC
+     LIMIT ?`,
   )
-    .bind(companyId)
+    .bind(...params)
     .all<Record<string, unknown>>();
-  return rows.results.map(formatWorkCategory);
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last ? encodeCursor({ name: String(last.name ?? ""), id: Number(last.id) }) : null;
+  return {
+    items: slice.map(formatWorkCategory),
+    next_cursor: nextCursor,
+    has_more: hasMore,
+  };
 }
 
 async function upsertWorkCategory(
@@ -1361,7 +1497,7 @@ async function mergeWorkCategories(
     throw new HttpError("La categoría de origen y destino no pueden ser la misma.", 400);
   }
   const check = await env.DB.prepare(
-    "SELECT id FROM work_categories WHERE id IN (?, ?) AND company_id = ?",
+    "SELECT id FROM work_categories WHERE id IN (?, ?) AND company_id = ? LIMIT 2",
   )
     .bind(sourceId, targetId, companyId)
     .all<{ id: number }>();
@@ -1463,34 +1599,96 @@ async function portalGetProject(
   if (!row) throw new HttpError("Proyecto no encontrado o sin acceso.", 404);
 
   const projectId = Number(row.id);
-  const [taskRows, invoiceRows] = await Promise.all([
-    env.DB.prepare(
-      `SELECT wi.id, wi.parent_id, wi.title, wi.status, wi.priority, wi.due_date, wi.review_messages,
-              COALESCE(wi.due_date, parent.due_date) AS effective_due_date
-       FROM work_items wi
-       LEFT JOIN work_items parent ON parent.id = wi.parent_id
-       WHERE wi.project_id = ? AND wi.status <> 'archived'
-       ORDER BY wi.sort_order, wi.created_at`,
-    )
-      .bind(projectId)
-      .all<Record<string, unknown>>(),
-    env.DB.prepare(
-      `SELECT id, series, number, kind, status, issued_at, operation_date, due_at,
-              total_cents, paid_cents, payment_status
-       FROM invoices
-       WHERE project_id = ? AND status = 'issued'
-       ORDER BY issued_at DESC`,
-    )
-      .bind(projectId)
-      .all<Record<string, unknown>>(),
-  ]);
+  const loadPortalTasks = async (): Promise<Record<string, unknown>[]> => {
+    const all: Record<string, unknown>[] = [];
+    let afterSort = Number.NEGATIVE_INFINITY;
+    let afterCreated = "";
+    let afterId = 0;
+    let first = true;
+    while (true) {
+      const page = first
+        ? await env.DB.prepare(
+            `SELECT wi.id, wi.parent_id, wi.title, wi.status, wi.priority, wi.due_date, wi.review_messages,
+                    wi.sort_order, wi.created_at,
+                    COALESCE(wi.due_date, parent.due_date) AS effective_due_date
+             FROM work_items wi
+             LEFT JOIN work_items parent ON parent.id = wi.parent_id
+             WHERE wi.project_id = ? AND wi.status <> 'archived'
+             ORDER BY wi.sort_order ASC, wi.created_at ASC, wi.id ASC
+             LIMIT ?`,
+          )
+            .bind(projectId, MAX_PAGE_LIMIT)
+            .all<Record<string, unknown>>()
+        : await env.DB.prepare(
+            `SELECT wi.id, wi.parent_id, wi.title, wi.status, wi.priority, wi.due_date, wi.review_messages,
+                    wi.sort_order, wi.created_at,
+                    COALESCE(wi.due_date, parent.due_date) AS effective_due_date
+             FROM work_items wi
+             LEFT JOIN work_items parent ON parent.id = wi.parent_id
+             WHERE wi.project_id = ? AND wi.status <> 'archived'
+               AND (wi.sort_order > ? OR (wi.sort_order = ? AND (wi.created_at > ? OR (wi.created_at = ? AND wi.id > ?))))
+             ORDER BY wi.sort_order ASC, wi.created_at ASC, wi.id ASC
+             LIMIT ?`,
+          )
+            .bind(projectId, afterSort, afterSort, afterCreated, afterCreated, afterId, MAX_PAGE_LIMIT)
+            .all<Record<string, unknown>>();
+      first = false;
+      all.push(...page.results);
+      if (page.results.length < MAX_PAGE_LIMIT) break;
+      const last = page.results[page.results.length - 1]!;
+      afterSort = Number(last.sort_order ?? 0);
+      afterCreated = String(last.created_at ?? "");
+      afterId = Number(last.id ?? 0);
+    }
+    return all;
+  };
+
+  const loadPortalInvoices = async (): Promise<Record<string, unknown>[]> => {
+    const all: Record<string, unknown>[] = [];
+    let afterIssued = "";
+    let afterId = 0;
+    let first = true;
+    while (true) {
+      const page = first
+        ? await env.DB.prepare(
+            `SELECT id, series, number, kind, status, issued_at, operation_date, due_at,
+                    total_cents, paid_cents, payment_status
+             FROM invoices
+             WHERE project_id = ? AND status = 'issued'
+             ORDER BY issued_at DESC, id DESC
+             LIMIT ?`,
+          )
+            .bind(projectId, MAX_PAGE_LIMIT)
+            .all<Record<string, unknown>>()
+        : await env.DB.prepare(
+            `SELECT id, series, number, kind, status, issued_at, operation_date, due_at,
+                    total_cents, paid_cents, payment_status
+             FROM invoices
+             WHERE project_id = ? AND status = 'issued'
+               AND (issued_at < ? OR (issued_at = ? AND id < ?))
+             ORDER BY issued_at DESC, id DESC
+             LIMIT ?`,
+          )
+            .bind(projectId, afterIssued, afterIssued, afterId, MAX_PAGE_LIMIT)
+            .all<Record<string, unknown>>();
+      first = false;
+      all.push(...page.results);
+      if (page.results.length < MAX_PAGE_LIMIT) break;
+      const last = page.results[page.results.length - 1]!;
+      afterIssued = String(last.issued_at ?? "");
+      afterId = Number(last.id ?? 0);
+    }
+    return all;
+  };
+
+  const [taskRows, invoiceRows] = await Promise.all([loadPortalTasks(), loadPortalInvoices()]);
 
   const management = normalizeProjectManagement(parseJsonObject(row.management, {}));
   const requests = parseJsonArray<WorkProjectRequest>(row.requests, []).filter(
     (entry) => Number(entry.requester_user_id) === userId,
   );
 
-  const tasks: ClientPortalTask[] = taskRows.results.map((task) => ({
+  const tasks: ClientPortalTask[] = taskRows.map((task) => ({
     id: Number(task.id),
     parent_id: task.parent_id == null ? null : Number(task.parent_id),
     title: String(task.title ?? ""),
@@ -1501,7 +1699,7 @@ async function portalGetProject(
     review_messages: parseJsonArray<WorkReviewMessage>(task.review_messages, []),
   }));
 
-  const invoices: ClientPortalInvoice[] = invoiceRows.results.map((inv) => ({
+  const invoices: ClientPortalInvoice[] = invoiceRows.map((inv) => ({
     id: Number(inv.id),
     series: String(inv.series ?? ""),
     number: String(inv.number ?? ""),
@@ -1531,16 +1729,39 @@ async function portalGetProject(
   };
 }
 
-async function portalListProjects(env: Env, userId: number): Promise<ClientPortalProject[]> {
+async function portalListProjectsPage(
+  env: Env,
+  userId: number,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<ClientPortalProject>> {
+  const decoded = decodeCursor<{ updated_at?: unknown; id?: unknown }>(cursor);
+  const clauses = ["access.user_id = ?", "p.status <> 'archived'"];
+  const params: unknown[] = [userId];
+  if (decoded && typeof decoded.updated_at === "string" && Number.isInteger(Number(decoded.id))) {
+    clauses.push("(p.updated_at < ? OR (p.updated_at = ? AND p.id < ?))");
+    params.push(decoded.updated_at, decoded.updated_at, Number(decoded.id));
+  }
+  params.push(limit + 1);
   const rows = await env.DB.prepare(
-    `SELECT p.uid FROM work_projects p
+    `SELECT p.id, p.uid, p.updated_at
+     FROM work_projects p
      INNER JOIN project_client_access access ON access.project_id = p.id
-     WHERE access.user_id = ? AND p.status <> 'archived'
-     ORDER BY p.updated_at DESC`,
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY p.updated_at DESC, p.id DESC
+     LIMIT ?`,
   )
-    .bind(userId)
-    .all<{ uid: string }>();
-  return Promise.all(rows.results.map((r) => portalGetProject(env, userId, String(r.uid))));
+    .bind(...params)
+    .all<{ id: number; uid: string; updated_at: string }>();
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const items = await Promise.all(slice.map((r) => portalGetProject(env, userId, String(r.uid))));
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({ updated_at: String(last.updated_at ?? ""), id: Number(last.id) })
+      : null;
+  return { items, next_cursor: nextCursor, has_more: hasMore };
 }
 
 async function portalCreateRequest(
@@ -1752,8 +1973,15 @@ export async function handleWorkPortalRpc(ctx: RpcContext): Promise<unknown> {
       throw new HttpError("Se requiere un perfil de cliente.", 403);
     }
     switch (ctx.cmd) {
-      case "portal_list_projects":
-        return portalListProjects(ctx.env, user.id);
+      case "portal_list_projects": {
+        const pageArgs = parsePaginationArgs(ctx.args);
+        if (pageArgs.paginated) {
+          return portalListProjectsPage(ctx.env, user.id, pageArgs.cursor, pageArgs.limit);
+        }
+        return collectAllKeysetPages((cursor, limit) =>
+          portalListProjectsPage(ctx.env, user.id, cursor, limit),
+        );
+      }
       case "portal_get_project":
         return portalGetProject(ctx.env, user.id, String(ctx.args.reference ?? ""));
       case "portal_create_request":
@@ -1788,12 +2016,16 @@ export async function handleWorkPortalRpc(ctx: RpcContext): Promise<unknown> {
   const companyId = await requireActiveCompany(ctx.env, ctx.session.rawUser, ctx.token);
 
   switch (ctx.cmd) {
-    case "list_work_projects":
-      return listWorkProjects(
-        ctx.env,
-        companyId,
-        ctx.args.status_filter as string | undefined,
+    case "list_work_projects": {
+      const pageArgs = parsePaginationArgs(ctx.args);
+      const statusFilter = ctx.args.status_filter as string | undefined;
+      if (pageArgs.paginated) {
+        return listWorkProjectsPage(ctx.env, companyId, statusFilter, pageArgs.cursor, pageArgs.limit);
+      }
+      return collectAllKeysetPages((cursor, limit) =>
+        listWorkProjectsPage(ctx.env, companyId, statusFilter, cursor, limit),
       );
+    }
     case "get_work_project":
       return getWorkProject(
         ctx.env,
@@ -1819,12 +2051,16 @@ export async function handleWorkPortalRpc(ctx: RpcContext): Promise<unknown> {
         Number(ctx.args.project_id),
         Array.isArray(ctx.args.item_ids) ? ctx.args.item_ids.map(Number) : undefined,
       );
-    case "list_work_items":
-      return listWorkItems(
-        ctx.env,
-        companyId,
-        (ctx.args.filters ?? undefined) as WorkItemFilters | undefined,
+    case "list_work_items": {
+      const pageArgs = parsePaginationArgs(ctx.args);
+      const filters = (ctx.args.filters ?? undefined) as WorkItemFilters | undefined;
+      if (pageArgs.paginated) {
+        return listWorkItemsPage(ctx.env, companyId, filters, pageArgs.cursor, pageArgs.limit);
+      }
+      return collectAllKeysetPages((cursor, limit) =>
+        listWorkItemsPage(ctx.env, companyId, filters, cursor, limit),
       );
+    }
     case "upsert_work_item":
       return upsertWorkItem(
         ctx.env,
@@ -1836,8 +2072,15 @@ export async function handleWorkPortalRpc(ctx: RpcContext): Promise<unknown> {
       return submitTaskForClientValidation(ctx.env, user, companyId, Number(ctx.args.task_id));
     case "archive_work_item":
       return archiveWorkItem(ctx.env, companyId, Number(ctx.args.id));
-    case "list_work_categories":
-      return listWorkCategories(ctx.env, companyId);
+    case "list_work_categories": {
+      const pageArgs = parsePaginationArgs(ctx.args);
+      if (pageArgs.paginated) {
+        return listWorkCategoriesPage(ctx.env, companyId, pageArgs.cursor, pageArgs.limit);
+      }
+      return collectAllKeysetPages((cursor, limit) =>
+        listWorkCategoriesPage(ctx.env, companyId, cursor, limit),
+      );
+    }
     case "upsert_work_category":
       requireAdminCategoryManagement(user);
       return upsertWorkCategory(
@@ -1869,8 +2112,15 @@ export async function handleWorkPortalRpc(ctx: RpcContext): Promise<unknown> {
     case "archive_work_category":
       requireAdminCategoryManagement(user);
       return archiveWorkCategory(ctx.env, companyId, Number(ctx.args.id));
-    case "list_work_members":
-      return listWorkMembers(ctx.env, companyId);
+    case "list_work_members": {
+      const pageArgs = parsePaginationArgs(ctx.args);
+      if (pageArgs.paginated) {
+        return listWorkMembersPage(ctx.env, companyId, pageArgs.cursor, pageArgs.limit);
+      }
+      return collectAllKeysetPages((cursor, limit) =>
+        listWorkMembersPage(ctx.env, companyId, cursor, limit),
+      );
+    }
     case "capture_dashboard_alert":
       return captureDashboardAlert(ctx.env, user, companyId, (ctx.args.input ?? {}) as Record<string, unknown>);
     default:

@@ -33,7 +33,7 @@ describe("POST /api/rpc", () => {
 
     const response = await POST({ request } as Parameters<typeof POST>[0]);
     expect(response.status).toBe(503);
-    const body = await response.json();
+    const body = (await response.json()) as { error?: string };
     expect(body.error).toContain("No hay conexión a PostgreSQL");
   });
 
@@ -54,7 +54,7 @@ describe("POST /api/rpc", () => {
     const response = await POST({ request } as Parameters<typeof POST>[0]);
     expect(response.status).toBe(200);
     expect(mockReopenInvoicedBudget).toHaveBeenCalledWith(42, "test-token");
-    const body = await response.json();
+    const body = (await response.json()) as { error?: string };
     expect(body).toEqual({ id: 42, status: "sent" });
   });
 

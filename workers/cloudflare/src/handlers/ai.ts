@@ -31,6 +31,7 @@ import {
   errorResponse,
   HttpError,
   json,
+  MAX_PAGE_LIMIT,
   oauthMasterKey,
   readSettings,
   requireActiveCompany,
@@ -276,28 +277,61 @@ function mapProductForAi(row: Record<string, unknown>): Product {
 }
 
 async function buildWorkerAiPrompt(env: Env, companyId: number, settings: WorkerSettings): Promise<string> {
+  const loadActiveProducts = async (): Promise<Record<string, unknown>[]> => {
+    const all: Record<string, unknown>[] = [];
+    let afterId = 0;
+    while (true) {
+      const page = await env.DB.prepare(
+        `SELECT id, company_id, sku, name, stock, min_stock, cost_cents, price_cents, vat_rate, active
+         FROM products
+         WHERE company_id = ? AND active = 1 AND id > ?
+         ORDER BY id ASC
+         LIMIT ?`,
+      )
+        .bind(companyId, afterId, MAX_PAGE_LIMIT)
+        .all<Record<string, unknown>>();
+      all.push(...page.results);
+      if (page.results.length < MAX_PAGE_LIMIT) break;
+      const nextId = Number(page.results[page.results.length - 1]?.id ?? 0);
+      if (!Number.isFinite(nextId) || nextId <= afterId) break;
+      afterId = nextId;
+    }
+    return all;
+  };
+
   const [company, stats, productRows, saleRows] = await Promise.all([
     env.DB.prepare("SELECT trade_name FROM companies WHERE id = ?")
       .bind(companyId)
       .first<{ trade_name?: string }>(),
     queryDashboardStats(env, companyId),
-    env.DB.prepare("SELECT * FROM products WHERE company_id = ? AND active = 1 ORDER BY name")
-      .bind(companyId)
-      .all<Record<string, unknown>>(),
+    loadActiveProducts(),
     env.DB.prepare(
-      "SELECT s.*, c.name AS customer_name FROM sales s LEFT JOIN customers c ON c.id=s.customer_id WHERE s.company_id=? ORDER BY s.sold_at DESC LIMIT 50",
+      `SELECT s.id, s.company_id, s.customer_id, s.number, s.sold_at, s.subtotal_cents,
+              s.vat_cents, s.total_cents, s.refunded_cents, s.notes, s.status, c.name AS customer_name
+       FROM sales s
+       LEFT JOIN customers c ON c.id = s.customer_id
+       WHERE s.company_id = ?
+       ORDER BY s.sold_at DESC
+       LIMIT 50`,
     )
       .bind(companyId)
       .all<Record<string, unknown>>(),
   ]);
 
-  const products = productRows.results.map(mapProductForAi);
+  const products = productRows.map(mapProductForAi);
   const sales: Sale[] = [];
   for (const row of saleRows.results) {
     const lineRows = await env.DB.prepare(
-      "SELECT sl.*, p.name AS product_name FROM sale_lines sl JOIN products p ON p.id = sl.product_id WHERE sl.sale_id = ?",
+      `SELECT sl.id, sl.sale_id, sl.product_id, sl.qty, sl.returned_qty, sl.unit_price_cents,
+              sl.vat_rate, sl.line_base_cents, sl.line_vat_cents, sl.line_total_cents,
+              p.name AS product_name
+       FROM sale_lines sl
+       JOIN products p ON p.id = sl.product_id
+       WHERE sl.sale_id = ?
+       ORDER BY sl.id ASC
+       LIMIT ?`,
     )
-      .bind(row.id)
+      .bind(row.id, MAX_PAGE_LIMIT)
       .all<Record<string, unknown>>();
     sales.push({
       ...(row as unknown as Sale),
@@ -543,6 +577,9 @@ async function openaiOAuthDisconnect(request: Request, env: Env): Promise<Respon
 }
 
 async function aiStream(request: Request, env: Env): Promise<Response> {
+  if (request.signal?.aborted) {
+    return errorResponse("Solicitud cancelada", 499);
+  }
   const user = await authenticate(env, request, {});
   const companyId = await requireActiveCompany(env, user, bearerToken(request, {}));
   let body: { messages?: unknown };
@@ -564,6 +601,8 @@ async function aiStream(request: Request, env: Env): Promise<Response> {
     workerAiConfig(env, settings, oauth, new URL(request.url)),
     prompt,
     body.messages as AiMessage[],
+    fetch,
+    { signal: request.signal },
   );
 }
 
@@ -579,7 +618,11 @@ export async function handleAiRpc(ctx: RpcContext): Promise<unknown> {
     const settings = await readSettings(ctx.env.DB, companyId, ctx.env);
     const configuredClientId = (settings.openai_oauth_client_id || ctx.env.OPENAI_OAUTH_CLIENT_ID || "").trim();
     const oauth = await loadUserOpenAiOAuth(ctx.env, userId, configuredClientId);
-    return checkAiHealth(workerAiConfig(ctx.env, settings, oauth, requestUrl));
+    return checkAiHealth(
+      workerAiConfig(ctx.env, settings, oauth, requestUrl),
+      fetch,
+      { signal: ctx.request.signal },
+    );
   }
 
   if (ctx.cmd === "ai_chat") {
@@ -596,6 +639,8 @@ export async function handleAiRpc(ctx: RpcContext): Promise<unknown> {
       workerAiConfig(ctx.env, settings, oauth, requestUrl),
       prompt,
       ctx.args.messages as AiMessage[],
+      fetch,
+      { signal: ctx.request.signal },
     );
   }
 

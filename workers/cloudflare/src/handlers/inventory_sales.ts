@@ -22,13 +22,32 @@ import type {
 import { isVatRate, lineBreakdown, type VatRate } from "../../../../src/lib/vat";
 import {
   canUserAccessCompany,
+  collectAllKeysetPages,
+  decodeCursor,
+  encodeCursor,
   HttpError,
   json,
+  MAX_PAGE_LIMIT,
+  type PaginatedResult,
   parseJsonArray,
+  parsePaginationArgs,
   requireActiveCompany,
   toIso,
 } from "../db";
 import type { D1PreparedStatement, Env, RpcContext } from "../types";
+
+const PRODUCT_COLUMNS = `id, company_id, sku, name, description, category, stock, min_stock,
+  cost_cents, price_cents, vat_rate, active, supplier_name, supplier_contact, supplier_email,
+  supplier_phone, fulfillment_mode, stock_location, condition_code, publication_status,
+  sales_policy, supplier_source_status, supply_status, supplier_last_verified_at,
+  availability_eta, currency, image_url, evidence, created_at, updated_at`;
+
+const INVENTORY_MOVEMENT_COLUMNS = `im.id, im.company_id, im.product_id, im.from_location_id,
+  im.to_location_id, im.movement_type, im.reason_code, im.qty, im.cost_cents, im.actor_id,
+  im.notes, im.ref_type, im.ref_id, im.reversed_movement_id, im.is_reversal, im.created_at,
+  p.sku AS product_sku, p.name AS product_name,
+  fl.name AS from_location_name, tl.name AS to_location_name,
+  u.display_name AS created_by_name`;
 
 export const INVENTORY_SALES_COMMANDS = new Set([
   "list_products",
@@ -238,7 +257,7 @@ export async function queryDashboardStats(
   const cashBalance = await getCashBalanceValue(env, companyId);
 
   const low = await env.DB.prepare(
-    "SELECT * FROM products WHERE company_id = ? AND active = 1 AND stock <= min_stock ORDER BY stock ASC, updated_at DESC LIMIT 10",
+    `SELECT ${PRODUCT_COLUMNS} FROM products WHERE company_id = ? AND active = 1 AND stock <= min_stock ORDER BY stock ASC, updated_at DESC LIMIT 10`,
   )
     .bind(companyId)
     .all<Record<string, unknown>>();
@@ -725,15 +744,27 @@ export async function getSaleRecord(env: Env, companyId: number, saleId: number)
     throw new HttpError("Venta no encontrada", 404, "sale_not_found");
   }
 
-  const savedLines = await env.DB.prepare(
-    `SELECT sl.*, p.name AS product_name
-     FROM sale_lines sl
-     JOIN products p ON p.id = sl.product_id
-     WHERE sl.sale_id = ?
-     ORDER BY sl.id ASC`,
-  )
-    .bind(saleId)
-    .all<Record<string, unknown>>();
+  const savedLineRows: Record<string, unknown>[] = [];
+  let afterLineId = 0;
+  while (true) {
+    const page = await env.DB.prepare(
+      `SELECT sl.id, sl.sale_id, sl.product_id, sl.qty, sl.returned_qty, sl.unit_price_cents,
+              sl.vat_rate, sl.line_base_cents, sl.line_vat_cents, sl.line_total_cents,
+              p.name AS product_name
+       FROM sale_lines sl
+       JOIN products p ON p.id = sl.product_id
+       WHERE sl.sale_id = ? AND sl.id > ?
+       ORDER BY sl.id ASC
+       LIMIT ?`,
+    )
+      .bind(saleId, afterLineId, MAX_PAGE_LIMIT)
+      .all<Record<string, unknown>>();
+    savedLineRows.push(...page.results);
+    if (page.results.length < MAX_PAGE_LIMIT) break;
+    const nextId = Number(page.results[page.results.length - 1]?.id ?? 0);
+    if (nextId <= afterLineId) break;
+    afterLineId = nextId;
+  }
 
   return {
     id: Number(savedSale.id),
@@ -748,7 +779,7 @@ export async function getSaleRecord(env: Env, companyId: number, saleId: number)
     refunded_cents: Number(savedSale.refunded_cents ?? 0),
     notes: String(savedSale.notes ?? ""),
     status: String(savedSale.status ?? "completed"),
-    lines: savedLines.results.map((l) => ({
+    lines: savedLineRows.map((l) => ({
       id: Number(l.id),
       sale_id: Number(l.sale_id),
       product_id: Number(l.product_id),
@@ -970,9 +1001,25 @@ async function returnSaleLinesRecord(
     .first<Record<string, unknown>>();
   if (!saleRow) throw new HttpError("Venta no encontrada", 404, "sale_not_found");
 
-  const lineRows = await env.DB.prepare("SELECT * FROM sale_lines WHERE sale_id = ? ORDER BY id ASC")
-    .bind(saleId)
-    .all<Record<string, unknown>>();
+  const lineRowResults: Record<string, unknown>[] = [];
+  let afterSaleLineId = 0;
+  while (true) {
+    const page = await env.DB.prepare(
+      `SELECT id, sale_id, product_id, qty, returned_qty, unit_price_cents, vat_rate,
+              line_base_cents, line_vat_cents, line_total_cents
+       FROM sale_lines
+       WHERE sale_id = ? AND id > ?
+       ORDER BY id ASC
+       LIMIT ?`,
+    )
+      .bind(saleId, afterSaleLineId, MAX_PAGE_LIMIT)
+      .all<Record<string, unknown>>();
+    lineRowResults.push(...page.results);
+    if (page.results.length < MAX_PAGE_LIMIT) break;
+    const nextId = Number(page.results[page.results.length - 1]?.id ?? 0);
+    if (nextId <= afterSaleLineId) break;
+    afterSaleLineId = nextId;
+  }
 
   let plan: ReturnType<typeof planPartialReturn>;
   try {
@@ -984,7 +1031,7 @@ async function returnSaleLinesRecord(
         total_cents: Number(saleRow.total_cents ?? 0),
         refunded_cents: Number(saleRow.refunded_cents ?? 0),
       },
-      lineRows.results.map((l) => ({
+      lineRowResults.map((l) => ({
         id: Number(l.id),
         product_id: Number(l.product_id),
         qty: Number(l.qty),
@@ -1057,6 +1104,454 @@ async function returnSaleLinesRecord(
   return getSaleRecord(env, companyId, saleId);
 }
 
+async function listProductsPage(
+  env: Env,
+  companyId: number,
+  activeOnly: boolean,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<Product & Record<string, unknown>>> {
+  const decoded = decodeCursor<{ name?: unknown; id?: unknown }>(cursor);
+  const clauses = ["company_id = ?"];
+  const params: unknown[] = [companyId];
+  if (activeOnly) {
+    clauses.push(
+      "active = 1",
+      "COALESCE(publication_status, 'published') = 'published'",
+      "COALESCE(sales_policy, 'own_stock') != 'not_sellable'",
+      "COALESCE(supply_status, 'not_applicable') NOT IN ('ordered', 'in_transit', 'negotiating', 'quality_hold')",
+    );
+  }
+  if (decoded && typeof decoded.name === "string" && Number.isInteger(Number(decoded.id))) {
+    clauses.push("(name COLLATE NOCASE > ? OR (name COLLATE NOCASE = ? AND id > ?))");
+    params.push(decoded.name, decoded.name, Number(decoded.id));
+  }
+  params.push(limit + 1);
+  const rows = await env.DB.prepare(
+    `SELECT ${PRODUCT_COLUMNS} FROM products
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY name COLLATE NOCASE ASC, id ASC
+     LIMIT ?`,
+  )
+    .bind(...params)
+    .all<Record<string, unknown>>();
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const items = slice.map(mapProductRow);
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last ? encodeCursor({ name: String(last.name ?? ""), id: Number(last.id) }) : null;
+  return { items, next_cursor: nextCursor, has_more: hasMore };
+}
+
+async function listSuppliersPage(
+  env: Env,
+  companyId: number,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<Supplier>> {
+  const decoded = decodeCursor<{ name?: unknown; id?: unknown }>(cursor);
+  const clauses = ["company_id = ?"];
+  const params: unknown[] = [companyId];
+  if (decoded && typeof decoded.name === "string" && Number.isInteger(Number(decoded.id))) {
+    clauses.push("(name COLLATE NOCASE > ? OR (name COLLATE NOCASE = ? AND id > ?))");
+    params.push(decoded.name, decoded.name, Number(decoded.id));
+  }
+  params.push(limit + 1);
+  const rows = await env.DB.prepare(
+    `SELECT id, company_id, name, contact, email, phone, ordering_method, notes, active, created_at, updated_at
+     FROM suppliers
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY name COLLATE NOCASE ASC, id ASC
+     LIMIT ?`,
+  )
+    .bind(...params)
+    .all<Record<string, unknown>>();
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const items = slice.map(
+    (s): Supplier => ({
+      id: Number(s.id),
+      company_id: Number(s.company_id),
+      name: String(s.name ?? ""),
+      contact: String(s.contact ?? ""),
+      email: String(s.email ?? ""),
+      phone: String(s.phone ?? ""),
+      ordering_method: String(s.ordering_method ?? "email"),
+      notes: String(s.notes ?? ""),
+      active: !!s.active,
+      created_at: toIso(s.created_at),
+      updated_at: toIso(s.updated_at),
+    }),
+  );
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last ? encodeCursor({ name: String(last.name ?? ""), id: Number(last.id) }) : null;
+  return { items, next_cursor: nextCursor, has_more: hasMore };
+}
+
+async function listWarehousesPage(
+  env: Env,
+  companyId: number,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<Warehouse>> {
+  const decoded = decodeCursor<{ is_default?: unknown; name?: unknown; id?: unknown }>(cursor);
+  const clauses = ["company_id = ?"];
+  const params: unknown[] = [companyId];
+  if (
+    decoded &&
+    Number.isInteger(Number(decoded.is_default)) &&
+    typeof decoded.name === "string" &&
+    Number.isInteger(Number(decoded.id))
+  ) {
+    clauses.push(
+      "(is_default < ? OR (is_default = ? AND (name COLLATE NOCASE > ? OR (name COLLATE NOCASE = ? AND id > ?))))",
+    );
+    const isDef = Number(decoded.is_default);
+    params.push(isDef, isDef, decoded.name, decoded.name, Number(decoded.id));
+  }
+  params.push(limit + 1);
+  const rows = await env.DB.prepare(
+    `SELECT id, company_id, code, name, address, is_default, active, created_at, updated_at
+     FROM warehouses
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY is_default DESC, name COLLATE NOCASE ASC, id ASC
+     LIMIT ?`,
+  )
+    .bind(...params)
+    .all<Record<string, unknown>>();
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const items = slice.map(
+    (w): Warehouse => ({
+      id: Number(w.id),
+      company_id: Number(w.company_id),
+      code: String(w.code ?? ""),
+      name: String(w.name ?? ""),
+      address: w.address == null ? null : String(w.address),
+      is_default: !!w.is_default,
+      active: !!w.active,
+      created_at: toIso(w.created_at),
+      updated_at: w.updated_at ? toIso(w.updated_at) : null,
+    }),
+  );
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({
+          is_default: last.is_default ? 1 : 0,
+          name: String(last.name ?? ""),
+          id: Number(last.id),
+        })
+      : null;
+  return { items, next_cursor: nextCursor, has_more: hasMore };
+}
+
+async function listStockLocationsPage(
+  env: Env,
+  companyId: number,
+  warehouseId: number | null,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<StockLocation & { is_default?: boolean }>> {
+  const decoded = decodeCursor<{ is_default?: unknown; name?: unknown; id?: unknown }>(cursor);
+  const clauses = ["company_id = ?"];
+  const params: unknown[] = [companyId];
+  if (warehouseId != null && Number.isInteger(warehouseId)) {
+    clauses.push("warehouse_id = ?");
+    params.push(warehouseId);
+  }
+  if (
+    decoded &&
+    Number.isInteger(Number(decoded.is_default)) &&
+    typeof decoded.name === "string" &&
+    Number.isInteger(Number(decoded.id))
+  ) {
+    clauses.push(
+      "(is_default < ? OR (is_default = ? AND (name COLLATE NOCASE > ? OR (name COLLATE NOCASE = ? AND id > ?))))",
+    );
+    const isDef = Number(decoded.is_default);
+    params.push(isDef, isDef, decoded.name, decoded.name, Number(decoded.id));
+  }
+  params.push(limit + 1);
+  const rows = await env.DB.prepare(
+    `SELECT id, company_id, warehouse_id, code, name, location_type, is_default, allow_negative_stock, active, created_at, updated_at
+     FROM stock_locations
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY is_default DESC, name COLLATE NOCASE ASC, id ASC
+     LIMIT ?`,
+  )
+    .bind(...params)
+    .all<Record<string, unknown>>();
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const items = slice.map(
+    (l): StockLocation & { is_default?: boolean } => ({
+      id: Number(l.id),
+      company_id: Number(l.company_id),
+      warehouse_id: l.warehouse_id == null ? null : Number(l.warehouse_id),
+      code: String(l.code ?? ""),
+      name: String(l.name ?? ""),
+      location_type: String(l.location_type || "warehouse"),
+      is_default: !!l.is_default,
+      allow_negative_stock: !!l.allow_negative_stock,
+      active: !!l.active,
+      created_at: toIso(l.created_at),
+      updated_at: l.updated_at ? toIso(l.updated_at) : null,
+    }),
+  );
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({
+          is_default: last.is_default ? 1 : 0,
+          name: String(last.name ?? ""),
+          id: Number(last.id),
+        })
+      : null;
+  return { items, next_cursor: nextCursor, has_more: hasMore };
+}
+
+async function listStockBalancesPage(
+  env: Env,
+  companyId: number,
+  filters: Record<string, unknown>,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<StockBalance & { blocked: number }>> {
+  const decoded = decodeCursor<{ product_id?: unknown; location_id?: unknown }>(cursor);
+  const productId = filters.product_id == null ? null : Number(filters.product_id);
+  const locationId = filters.location_id == null ? null : Number(filters.location_id);
+  const clauses = ["sb.company_id = ?"];
+  const params: unknown[] = [companyId];
+  if (productId != null && Number.isInteger(productId)) {
+    clauses.push("sb.product_id = ?");
+    params.push(productId);
+  }
+  if (locationId != null && Number.isInteger(locationId)) {
+    clauses.push("sb.location_id = ?");
+    params.push(locationId);
+  }
+  if (
+    decoded &&
+    Number.isInteger(Number(decoded.product_id)) &&
+    Number.isInteger(Number(decoded.location_id))
+  ) {
+    clauses.push("(sb.product_id > ? OR (sb.product_id = ? AND sb.location_id > ?))");
+    params.push(Number(decoded.product_id), Number(decoded.product_id), Number(decoded.location_id));
+  }
+  params.push(limit + 1);
+  const rows = await env.DB.prepare(
+    `SELECT sb.company_id, sb.product_id, sb.location_id, sb.on_hand, sb.reserved, sb.blocked,
+            sb.incoming, sb.available, sb.updated_at, sl.name AS location_name, sl.warehouse_id
+     FROM stock_balances sb
+     LEFT JOIN stock_locations sl ON sb.location_id = sl.id AND sl.company_id = sb.company_id
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY sb.product_id ASC, sb.location_id ASC
+     LIMIT ?`,
+  )
+    .bind(...params)
+    .all<Record<string, unknown>>();
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const items = slice.map((r): StockBalance & { blocked: number } => {
+    const onHand = Number(r.on_hand ?? 0);
+    const reserved = Number(r.reserved ?? 0);
+    const blocked = Number(r.blocked ?? 0);
+    return {
+      company_id: Number(r.company_id),
+      product_id: Number(r.product_id),
+      location_id: Number(r.location_id),
+      location_name: String(r.location_name ?? ""),
+      warehouse_id: r.warehouse_id == null ? null : Number(r.warehouse_id),
+      on_hand: onHand,
+      reserved,
+      blocked,
+      incoming: Number(r.incoming ?? 0),
+      available: r.available == null ? onHand - reserved - blocked : Number(r.available),
+      updated_at: toIso(r.updated_at),
+    };
+  });
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({
+          product_id: Number(last.product_id),
+          location_id: Number(last.location_id),
+        })
+      : null;
+  return { items, next_cursor: nextCursor, has_more: hasMore };
+}
+
+async function listInventoryMovementsPage(
+  env: Env,
+  companyId: number,
+  filters: Record<string, unknown>,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<InventoryMovement>> {
+  const decoded = decodeCursor<{ created_at?: unknown; id?: unknown }>(cursor);
+  const productId = filters.product_id == null ? null : Number(filters.product_id);
+  const locationId = filters.location_id == null ? null : Number(filters.location_id);
+  const clauses = ["im.company_id = ?"];
+  const params: unknown[] = [companyId];
+  if (productId != null && Number.isInteger(productId)) {
+    clauses.push("im.product_id = ?");
+    params.push(productId);
+  }
+  if (locationId != null && Number.isInteger(locationId)) {
+    clauses.push("(im.from_location_id = ? OR im.to_location_id = ?)");
+    params.push(locationId, locationId);
+  }
+  if (decoded && typeof decoded.created_at === "string" && Number.isInteger(Number(decoded.id))) {
+    clauses.push("(im.created_at < ? OR (im.created_at = ? AND im.id < ?))");
+    params.push(decoded.created_at, decoded.created_at, Number(decoded.id));
+  }
+  params.push(limit + 1);
+  const rows = await env.DB.prepare(
+    `SELECT ${INVENTORY_MOVEMENT_COLUMNS}
+     FROM inventory_movements im
+     LEFT JOIN products p ON im.product_id = p.id AND p.company_id = im.company_id
+     LEFT JOIN stock_locations fl ON im.from_location_id = fl.id AND fl.company_id = im.company_id
+     LEFT JOIN stock_locations tl ON im.to_location_id = tl.id AND tl.company_id = im.company_id
+     LEFT JOIN users u ON im.actor_id = u.id
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY im.created_at DESC, im.id DESC
+     LIMIT ?`,
+  )
+    .bind(...params)
+    .all<Record<string, unknown>>();
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const items = slice.map(mapMovementRow);
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({ created_at: String(last.created_at ?? ""), id: Number(last.id) })
+      : null;
+  return { items, next_cursor: nextCursor, has_more: hasMore };
+}
+
+async function listCustomersPage(
+  env: Env,
+  targetCompanyId: number,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<Customer>> {
+  const decoded = decodeCursor<{ name?: unknown; id?: unknown }>(cursor);
+  const clauses = ["company_id = ?"];
+  const params: unknown[] = [targetCompanyId];
+  if (decoded && typeof decoded.name === "string" && Number.isInteger(Number(decoded.id))) {
+    clauses.push("(name COLLATE NOCASE > ? OR (name COLLATE NOCASE = ? AND id > ?))");
+    params.push(decoded.name, decoded.name, Number(decoded.id));
+  }
+  params.push(limit + 1);
+  const rows = await env.DB.prepare(
+    `SELECT id, company_id, name, email, phone, nif, notes, created_at
+     FROM customers
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY name COLLATE NOCASE ASC, id ASC
+     LIMIT ?`,
+  )
+    .bind(...params)
+    .all<Record<string, unknown>>();
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const items = slice.map(mapCustomerRow);
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last ? encodeCursor({ name: String(last.name ?? ""), id: Number(last.id) }) : null;
+  return { items, next_cursor: nextCursor, has_more: hasMore };
+}
+
+async function listSalesPage(
+  env: Env,
+  companyId: number,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<Sale>> {
+  const decoded = decodeCursor<{ sold_at?: unknown; id?: unknown }>(cursor);
+  const clauses = ["s.company_id = ?"];
+  const params: unknown[] = [companyId];
+  if (decoded && typeof decoded.sold_at === "string" && Number.isInteger(Number(decoded.id))) {
+    clauses.push("(s.sold_at < ? OR (s.sold_at = ? AND s.id < ?))");
+    params.push(decoded.sold_at, decoded.sold_at, Number(decoded.id));
+  }
+  params.push(limit + 1);
+  const rows = await env.DB.prepare(
+    `SELECT s.id, s.company_id, s.customer_id, s.number, s.sold_at, s.subtotal_cents,
+            s.vat_cents, s.total_cents, s.refunded_cents, s.notes, s.status, c.name AS customer_name
+     FROM sales s
+     LEFT JOIN customers c ON c.id = s.customer_id AND c.company_id = s.company_id
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY s.sold_at DESC, s.id DESC
+     LIMIT ?`,
+  )
+    .bind(...params)
+    .all<Record<string, unknown>>();
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const items = slice.map(
+    (s): Sale => ({
+      id: Number(s.id),
+      company_id: Number(s.company_id ?? companyId),
+      customer_id: s.customer_id == null ? null : Number(s.customer_id),
+      customer_name: s.customer_name ? String(s.customer_name) : undefined,
+      number: String(s.number ?? ""),
+      sold_at: toIso(s.sold_at),
+      subtotal_cents: Number(s.subtotal_cents ?? 0),
+      vat_cents: Number(s.vat_cents ?? 0),
+      total_cents: Number(s.total_cents ?? 0),
+      refunded_cents: Number(s.refunded_cents ?? 0),
+      notes: String(s.notes ?? ""),
+      status: String(s.status ?? "completed"),
+    }),
+  );
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({ sold_at: String(last.sold_at ?? ""), id: Number(last.id) })
+      : null;
+  return { items, next_cursor: nextCursor, has_more: hasMore };
+}
+
+async function listCashMovementsPage(
+  env: Env,
+  companyId: number,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<CashMovement & { sale_number?: string }>> {
+  const decoded = decodeCursor<{ occurred_at?: unknown; id?: unknown }>(cursor);
+  const clauses = ["cm.company_id = ?"];
+  const params: unknown[] = [companyId];
+  if (decoded && typeof decoded.occurred_at === "string" && Number.isInteger(Number(decoded.id))) {
+    clauses.push("(cm.occurred_at < ? OR (cm.occurred_at = ? AND cm.id < ?))");
+    params.push(decoded.occurred_at, decoded.occurred_at, Number(decoded.id));
+  }
+  params.push(limit + 1);
+  const rows = await env.DB.prepare(
+    `SELECT cm.id, cm.company_id, cm.project_id, cm.kind, cm.amount_cents, cm.category,
+            cm.description, cm.sale_id, cm.occurred_at, s.number AS sale_number
+     FROM cash_movements cm
+     LEFT JOIN sales s ON cm.sale_id = s.id AND s.company_id = cm.company_id
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY cm.occurred_at DESC, cm.id DESC
+     LIMIT ?`,
+  )
+    .bind(...params)
+    .all<Record<string, unknown>>();
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const items = slice.map(mapCashMovementRow);
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({ occurred_at: String(last.occurred_at ?? ""), id: Number(last.id) })
+      : null;
+  return { items, next_cursor: nextCursor, has_more: hasMore };
+}
+
 export async function handleInventorySalesRpc(ctx: RpcContext): Promise<Response | null> {
   const { env, cmd, args, session } = ctx;
   if (!INVENTORY_SALES_COMMANDS.has(cmd)) return null;
@@ -1067,22 +1562,17 @@ export async function handleInventorySalesRpc(ctx: RpcContext): Promise<Response
   switch (cmd) {
     case "list_products": {
       const activeOnly = !!args.active_only;
-      const rows = activeOnly
-        ? await env.DB.prepare(
-            `SELECT * FROM products
-             WHERE company_id = ?
-               AND active = 1
-               AND COALESCE(publication_status, 'published') = 'published'
-               AND COALESCE(sales_policy, 'own_stock') != 'not_sellable'
-               AND COALESCE(supply_status, 'not_applicable') NOT IN ('ordered', 'in_transit', 'negotiating', 'quality_hold')
-             ORDER BY name COLLATE NOCASE`,
-          )
-            .bind(companyId)
-            .all<Record<string, unknown>>()
-        : await env.DB.prepare("SELECT * FROM products WHERE company_id = ? ORDER BY name COLLATE NOCASE")
-            .bind(companyId)
-            .all<Record<string, unknown>>();
-      return json(rows.results.map(mapProductRow));
+      const pageArgs = parsePaginationArgs(args);
+      if (pageArgs.paginated) {
+        return json(
+          await listProductsPage(env, companyId, activeOnly, pageArgs.cursor, pageArgs.limit),
+        );
+      }
+      return json(
+        await collectAllKeysetPages((cursor, limit) =>
+          listProductsPage(env, companyId, activeOnly, cursor, limit),
+        ),
+      );
     }
 
     case "upsert_product": {
@@ -1153,25 +1643,12 @@ export async function handleInventorySalesRpc(ctx: RpcContext): Promise<Response
     }
 
     case "list_suppliers": {
-      const rows = await env.DB.prepare("SELECT * FROM suppliers WHERE company_id = ? ORDER BY name COLLATE NOCASE")
-        .bind(companyId)
-        .all<Record<string, unknown>>();
+      const pageArgs = parsePaginationArgs(args);
+      if (pageArgs.paginated) {
+        return json(await listSuppliersPage(env, companyId, pageArgs.cursor, pageArgs.limit));
+      }
       return json(
-        rows.results.map(
-          (s): Supplier => ({
-            id: Number(s.id),
-            company_id: Number(s.company_id),
-            name: String(s.name ?? ""),
-            contact: String(s.contact ?? ""),
-            email: String(s.email ?? ""),
-            phone: String(s.phone ?? ""),
-            ordering_method: String(s.ordering_method ?? "email"),
-            notes: String(s.notes ?? ""),
-            active: !!s.active,
-            created_at: toIso(s.created_at),
-            updated_at: toIso(s.updated_at),
-          }),
-        ),
+        await collectAllKeysetPages((cursor, limit) => listSuppliersPage(env, companyId, cursor, limit)),
       );
     }
 
@@ -1213,140 +1690,65 @@ export async function handleInventorySalesRpc(ctx: RpcContext): Promise<Response
     }
 
     case "list_warehouses": {
-      const rows = await env.DB.prepare(
-        "SELECT * FROM warehouses WHERE company_id = ? ORDER BY is_default DESC, name COLLATE NOCASE",
-      )
-        .bind(companyId)
-        .all<Record<string, unknown>>();
+      const pageArgs = parsePaginationArgs(args);
+      if (pageArgs.paginated) {
+        return json(await listWarehousesPage(env, companyId, pageArgs.cursor, pageArgs.limit));
+      }
       return json(
-        rows.results.map(
-          (w): Warehouse => ({
-            id: Number(w.id),
-            company_id: Number(w.company_id),
-            code: String(w.code ?? ""),
-            name: String(w.name ?? ""),
-            address: w.address == null ? null : String(w.address),
-            is_default: !!w.is_default,
-            active: !!w.active,
-            created_at: toIso(w.created_at),
-            updated_at: w.updated_at ? toIso(w.updated_at) : null,
-          }),
-        ),
+        await collectAllKeysetPages((cursor, limit) => listWarehousesPage(env, companyId, cursor, limit)),
       );
     }
 
     case "list_stock_locations": {
       const warehouseId = args.warehouse_id == null ? null : Number(args.warehouse_id);
-      const rows = warehouseId
-        ? await env.DB.prepare(
-            "SELECT * FROM stock_locations WHERE company_id = ? AND warehouse_id = ? ORDER BY is_default DESC, name COLLATE NOCASE",
-          )
-            .bind(companyId, warehouseId)
-            .all<Record<string, unknown>>()
-        : await env.DB.prepare(
-            "SELECT * FROM stock_locations WHERE company_id = ? ORDER BY is_default DESC, name COLLATE NOCASE",
-          )
-            .bind(companyId)
-            .all<Record<string, unknown>>();
+      const pageArgs = parsePaginationArgs(args);
+      if (pageArgs.paginated) {
+        return json(
+          await listStockLocationsPage(env, companyId, warehouseId, pageArgs.cursor, pageArgs.limit),
+        );
+      }
       return json(
-        rows.results.map(
-          (l): StockLocation & { is_default?: boolean } => ({
-            id: Number(l.id),
-            company_id: Number(l.company_id),
-            warehouse_id: l.warehouse_id == null ? null : Number(l.warehouse_id),
-            code: String(l.code ?? ""),
-            name: String(l.name ?? ""),
-            location_type: String(l.location_type || "warehouse"),
-            is_default: !!l.is_default,
-            allow_negative_stock: !!l.allow_negative_stock,
-            active: !!l.active,
-            created_at: toIso(l.created_at),
-            updated_at: l.updated_at ? toIso(l.updated_at) : null,
-          }),
+        await collectAllKeysetPages((cursor, limit) =>
+          listStockLocationsPage(env, companyId, warehouseId, cursor, limit),
         ),
       );
     }
 
     case "list_stock_balances": {
       const filters = (args.filters ?? {}) as Record<string, unknown>;
-      const productId = filters.product_id == null ? null : Number(filters.product_id);
-      const locationId = filters.location_id == null ? null : Number(filters.location_id);
-      const clauses = ["sb.company_id = ?"];
-      const params: unknown[] = [companyId];
-      if (productId != null && Number.isInteger(productId)) {
-        clauses.push("sb.product_id = ?");
-        params.push(productId);
+      const pageArgs = parsePaginationArgs(args);
+      if (pageArgs.paginated) {
+        return json(
+          await listStockBalancesPage(env, companyId, filters, pageArgs.cursor, pageArgs.limit),
+        );
       }
-      if (locationId != null && Number.isInteger(locationId)) {
-        clauses.push("sb.location_id = ?");
-        params.push(locationId);
-      }
-      const rows = await env.DB.prepare(
-        `SELECT sb.*, sl.name AS location_name, sl.warehouse_id
-         FROM stock_balances sb
-         LEFT JOIN stock_locations sl ON sb.location_id = sl.id AND sl.company_id = sb.company_id
-         WHERE ${clauses.join(" AND ")}
-         ORDER BY sb.product_id ASC, sb.location_id ASC`,
-      )
-        .bind(...params)
-        .all<Record<string, unknown>>();
       return json(
-        rows.results.map((r): StockBalance & { blocked: number } => {
-          const onHand = Number(r.on_hand ?? 0);
-          const reserved = Number(r.reserved ?? 0);
-          const blocked = Number(r.blocked ?? 0);
-          return {
-            company_id: Number(r.company_id),
-            product_id: Number(r.product_id),
-            location_id: Number(r.location_id),
-            location_name: String(r.location_name ?? ""),
-            warehouse_id: r.warehouse_id == null ? null : Number(r.warehouse_id),
-            on_hand: onHand,
-            reserved,
-            blocked,
-            incoming: Number(r.incoming ?? 0),
-            available: r.available == null ? onHand - reserved - blocked : Number(r.available),
-            updated_at: toIso(r.updated_at),
-          };
-        }),
+        await collectAllKeysetPages((cursor, limit) =>
+          listStockBalancesPage(env, companyId, filters, cursor, limit),
+        ),
       );
     }
 
     case "list_inventory_movements": {
       const filters = (args.filters ?? {}) as Record<string, unknown>;
-      const productId = filters.product_id == null ? null : Number(filters.product_id);
-      const locationId = filters.location_id == null ? null : Number(filters.location_id);
-      const limit = filters.limit && Number(filters.limit) > 0 ? Math.min(500, Number(filters.limit)) : 200;
-      const clauses = ["im.company_id = ?"];
-      const params: unknown[] = [companyId];
-      if (productId != null && Number.isInteger(productId)) {
-        clauses.push("im.product_id = ?");
-        params.push(productId);
+      const pageArgs = parsePaginationArgs(args);
+      if (pageArgs.paginated) {
+        return json(
+          await listInventoryMovementsPage(env, companyId, filters, pageArgs.cursor, pageArgs.limit),
+        );
       }
-      if (locationId != null && Number.isInteger(locationId)) {
-        clauses.push("(im.from_location_id = ? OR im.to_location_id = ?)");
-        params.push(locationId, locationId);
+      const maxTotal =
+        filters.limit && Number(filters.limit) > 0 ? Math.min(500, Math.trunc(Number(filters.limit))) : 200;
+      const out: InventoryMovement[] = [];
+      let cursor: string | null = null;
+      while (out.length < maxTotal) {
+        const batchSize = Math.min(MAX_PAGE_LIMIT, maxTotal - out.length);
+        const page = await listInventoryMovementsPage(env, companyId, filters, cursor, batchSize);
+        out.push(...page.items);
+        if (!page.has_more || !page.next_cursor) break;
+        cursor = page.next_cursor;
       }
-      params.push(limit);
-      const rows = await env.DB.prepare(
-        `SELECT im.*,
-                p.sku AS product_sku,
-                p.name AS product_name,
-                fl.name AS from_location_name,
-                tl.name AS to_location_name,
-                u.display_name AS created_by_name
-         FROM inventory_movements im
-         LEFT JOIN products p ON im.product_id = p.id AND p.company_id = im.company_id
-         LEFT JOIN stock_locations fl ON im.from_location_id = fl.id AND fl.company_id = im.company_id
-         LEFT JOIN stock_locations tl ON im.to_location_id = tl.id AND tl.company_id = im.company_id
-         LEFT JOIN users u ON im.actor_id = u.id
-         WHERE ${clauses.join(" AND ")}
-         ORDER BY im.created_at DESC, im.id DESC
-         LIMIT ?`,
-      )
-        .bind(...params)
-        .all<Record<string, unknown>>();
-      return json(rows.results.map(mapMovementRow));
+      return json(out);
     }
 
     case "create_inventory_movement": {
@@ -1408,10 +1810,17 @@ export async function handleInventorySalesRpc(ctx: RpcContext): Promise<Response
       if (!(await canUserAccessCompany(env, session.rawUser, requestedCompanyId))) {
         throw new HttpError("No tienes acceso a esa empresa", 403);
       }
-      const rows = await env.DB.prepare("SELECT * FROM customers WHERE company_id=? ORDER BY name")
-        .bind(requestedCompanyId)
-        .all<Record<string, unknown>>();
-      return json(rows.results.map(mapCustomerRow));
+      const pageArgs = parsePaginationArgs(args);
+      if (pageArgs.paginated) {
+        return json(
+          await listCustomersPage(env, requestedCompanyId, pageArgs.cursor, pageArgs.limit),
+        );
+      }
+      return json(
+        await collectAllKeysetPages((cursor, limit) =>
+          listCustomersPage(env, requestedCompanyId, cursor, limit),
+        ),
+      );
     }
 
     case "upsert_customer": {
@@ -1461,28 +1870,12 @@ export async function handleInventorySalesRpc(ctx: RpcContext): Promise<Response
     }
 
     case "list_sales": {
-      const rows = await env.DB.prepare(
-        "SELECT s.*, c.name AS customer_name FROM sales s LEFT JOIN customers c ON c.id=s.customer_id AND c.company_id=s.company_id WHERE s.company_id=? ORDER BY s.sold_at DESC",
-      )
-        .bind(companyId)
-        .all<Record<string, unknown>>();
+      const pageArgs = parsePaginationArgs(args);
+      if (pageArgs.paginated) {
+        return json(await listSalesPage(env, companyId, pageArgs.cursor, pageArgs.limit));
+      }
       return json(
-        rows.results.map(
-          (s): Sale => ({
-            id: Number(s.id),
-            company_id: Number(s.company_id ?? companyId),
-            customer_id: s.customer_id == null ? null : Number(s.customer_id),
-            customer_name: s.customer_name ? String(s.customer_name) : undefined,
-            number: String(s.number ?? ""),
-            sold_at: toIso(s.sold_at),
-            subtotal_cents: Number(s.subtotal_cents ?? 0),
-            vat_cents: Number(s.vat_cents ?? 0),
-            total_cents: Number(s.total_cents ?? 0),
-            refunded_cents: Number(s.refunded_cents ?? 0),
-            notes: String(s.notes ?? ""),
-            status: String(s.status ?? "completed"),
-          }),
-        ),
+        await collectAllKeysetPages((cursor, limit) => listSalesPage(env, companyId, cursor, limit)),
       );
     }
 
@@ -1503,10 +1896,21 @@ export async function handleInventorySalesRpc(ctx: RpcContext): Promise<Response
         .first<Record<string, unknown>>();
       if (!saleRow) throw new HttpError("Venta no encontrada", 404);
       if (saleRow.status === "cancelled") throw new HttpError("La venta ya está cancelada", 409);
-      const lines = await env.DB.prepare("SELECT id, qty, returned_qty FROM sale_lines WHERE sale_id = ?")
-        .bind(saleId)
-        .all<{ id: number; qty: number; returned_qty?: number }>();
-      const requests: ReturnLineInput[] = lines.results
+      const lineRows: { id: number; qty: number; returned_qty?: number }[] = [];
+      let afterCancelLineId = 0;
+      while (true) {
+        const page = await env.DB.prepare(
+          "SELECT id, qty, returned_qty FROM sale_lines WHERE sale_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+        )
+          .bind(saleId, afterCancelLineId, MAX_PAGE_LIMIT)
+          .all<{ id: number; qty: number; returned_qty?: number }>();
+        lineRows.push(...page.results);
+        if (page.results.length < MAX_PAGE_LIMIT) break;
+        const nextId = Number(page.results[page.results.length - 1]?.id ?? 0);
+        if (nextId <= afterCancelLineId) break;
+        afterCancelLineId = nextId;
+      }
+      const requests: ReturnLineInput[] = lineRows
         .map((l) => ({
           line_id: Number(l.id),
           qty: Math.max(0, Number(l.qty) - Number(l.returned_qty ?? 0)),
@@ -1517,16 +1921,15 @@ export async function handleInventorySalesRpc(ctx: RpcContext): Promise<Response
     }
 
     case "list_cash_movements": {
-      const rows = await env.DB.prepare(
-        `SELECT cm.*, s.number AS sale_number
-         FROM cash_movements cm
-         LEFT JOIN sales s ON cm.sale_id = s.id AND s.company_id = cm.company_id
-         WHERE cm.company_id = ?
-         ORDER BY cm.occurred_at DESC, cm.id DESC`,
-      )
-        .bind(companyId)
-        .all<Record<string, unknown>>();
-      return json(rows.results.map(mapCashMovementRow));
+      const pageArgs = parsePaginationArgs(args);
+      if (pageArgs.paginated) {
+        return json(await listCashMovementsPage(env, companyId, pageArgs.cursor, pageArgs.limit));
+      }
+      return json(
+        await collectAllKeysetPages((cursor, limit) =>
+          listCashMovementsPage(env, companyId, cursor, limit),
+        ),
+      );
     }
 
     case "create_cash_movement": {

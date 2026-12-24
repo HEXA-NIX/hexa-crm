@@ -440,4 +440,42 @@ describe("AI provider shared module (OpenAI + Ollama)", () => {
     expect(fallbackOllama.provider).toBe("ollama");
     expect(fallbackOllama.configured).toBe(true);
   });
+
+  it("propagates external AbortSignal and handles AbortError cleanly in checkAiHealth, runAiChat, and streamAiChat", async () => {
+    const controller = new AbortController();
+    let seenSignal: AbortSignal | undefined;
+    const abortableFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seenSignal = init?.signal ?? undefined;
+      throw new DOMException("Aborted", "AbortError");
+    }) as typeof fetch;
+
+    controller.abort();
+    const healthRes = await checkAiHealth(
+      { aiProvider: "openai", openaiApiKey: "sk-test" },
+      abortableFetch,
+      { signal: controller.signal },
+    );
+    expect(seenSignal?.aborted).toBe(true);
+    expect(healthRes.ok).toBe(false);
+    expect(healthRes.error).toContain("cancelada");
+
+    const chatRes = await runAiChat(
+      { aiProvider: "openai", openaiApiKey: "sk-test" },
+      "Sistema",
+      [{ role: "user", content: "Hola" }],
+      abortableFetch,
+      { signal: controller.signal },
+    );
+    expect(chatRes.offline).toBe(true);
+    expect(chatRes.reply).toContain("cancelada");
+
+    const streamRes = await streamAiChat(
+      { aiProvider: "openai", openaiApiKey: "sk-test" },
+      "Sistema",
+      [{ role: "user", content: "Hola" }],
+      abortableFetch,
+      { signal: controller.signal },
+    );
+    expect(streamRes.status).toBe(499);
+  });
 });

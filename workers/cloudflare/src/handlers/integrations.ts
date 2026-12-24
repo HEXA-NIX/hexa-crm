@@ -40,6 +40,7 @@ import {
   hex,
   HttpError,
   json,
+  MAX_PAGE_LIMIT,
   parseJsonArray,
   parseJsonObject,
   pluginMasterKey,
@@ -939,9 +940,10 @@ async function whatsappAvailableLinksRpc(env: Env, userId: number, companyId: nu
      INNER JOIN companies c ON c.id = wl.company_id AND c.active = 1
      INNER JOIN company_members cm ON cm.company_id = wl.company_id AND cm.user_id = ?
      WHERE wl.company_id <> ?
-     ORDER BY c.trade_name, c.id`,
+     ORDER BY c.trade_name, c.id
+     LIMIT ?`,
   )
-    .bind(userId, companyId)
+    .bind(userId, companyId, MAX_PAGE_LIMIT)
     .all<{ company_id: number; trade_name: string; phone: string; device_id: string }>();
 
   const available: { company_id: number; trade_name: string; phone: string }[] = [];
@@ -1242,9 +1244,10 @@ async function processWhatsAppExpenseMessage(
            FROM companies c
            INNER JOIN company_whatsapp_links wl ON wl.company_id = c.id
            WHERE wl.phone = ? AND c.active = 1
-           ORDER BY c.trade_name, c.id`,
+           ORDER BY c.trade_name, c.id
+           LIMIT ?`,
         )
-          .bind(linkRow.phone)
+          .bind(linkRow.phone, MAX_PAGE_LIMIT)
           .all<{ id: number; trade_name: string; legal_name: string }>()
       ).results
     : (
@@ -1254,9 +1257,10 @@ async function processWhatsAppExpenseMessage(
            INNER JOIN company_members cm ON cm.company_id = c.id
            INNER JOIN users u ON u.id = cm.user_id
            WHERE u.id = ? AND u.active = 1 AND c.active = 1
-           ORDER BY c.trade_name, c.id`,
+           ORDER BY c.trade_name, c.id
+           LIMIT ?`,
         )
-          .bind(userId)
+          .bind(userId, MAX_PAGE_LIMIT)
           .all<{ id: number; trade_name: string; legal_name: string }>()
       ).results;
 
@@ -1278,9 +1282,10 @@ async function processWhatsAppExpenseMessage(
       `SELECT DISTINCT u.id, u.display_name, u.role, u.is_master, u.phone
        FROM users u
        INNER JOIN company_members cm ON cm.user_id = u.id
-       WHERE u.active = 1 AND cm.company_id IN (${placeholders})`,
+       WHERE u.active = 1 AND cm.company_id IN (${placeholders})
+       LIMIT ?`,
     )
-      .bind(...chunk)
+      .bind(...chunk, MAX_PAGE_LIMIT)
       .all<{ id: number; display_name: string; role: string; is_master: number; phone: string }>();
     const found = candidateUsers.results.find(
       (u) => String(u.phone ?? "").replace(/\D/g, "") === senderDigits,
@@ -1303,8 +1308,10 @@ async function processWhatsAppExpenseMessage(
     companyRows = senderUser.is_master
       ? (
           await env.DB.prepare(
-            "SELECT id, trade_name, legal_name FROM companies WHERE active = 1 ORDER BY trade_name, id",
-          ).all<{ id: number; trade_name: string; legal_name: string }>()
+            "SELECT id, trade_name, legal_name FROM companies WHERE active = 1 ORDER BY trade_name, id LIMIT ?",
+          )
+            .bind(MAX_PAGE_LIMIT)
+            .all<{ id: number; trade_name: string; legal_name: string }>()
         ).results
       : (
           await env.DB.prepare(
@@ -1312,9 +1319,10 @@ async function processWhatsAppExpenseMessage(
              FROM companies c
              INNER JOIN company_members cm ON cm.company_id = c.id
              WHERE cm.user_id = ? AND c.active = 1
-             ORDER BY c.trade_name, c.id`,
+             ORDER BY c.trade_name, c.id
+             LIMIT ?`,
           )
-            .bind(senderUser.id)
+            .bind(senderUser.id, MAX_PAGE_LIMIT)
             .all<{ id: number; trade_name: string; legal_name: string }>()
         ).results;
     linkedCompanyIds = companyRows.map((c) => Number(c.id));
@@ -1741,9 +1749,10 @@ async function processWhatsAppExpenseMessage(
           `SELECT DISTINCT p.id, p.name
            FROM work_projects p
            WHERE p.status <> 'archived' AND p.project_type IN ('own', 'internal')
-             AND (p.company_id IN (${placeholders}) OR p.task_company_id IN (${placeholders}) OR p.client_company_id IN (${placeholders}))`,
+             AND (p.company_id IN (${placeholders}) OR p.task_company_id IN (${placeholders}) OR p.client_company_id IN (${placeholders}))
+           LIMIT ?`,
         )
-          .bind(...chunk, ...chunk, ...chunk)
+          .bind(...chunk, ...chunk, ...chunk, MAX_PAGE_LIMIT)
           .all<{ id: number; name: string }>();
         for (const r of res.results) {
           seen.set(Number(r.id), { id: Number(r.id), name: String(r.name) });
@@ -1758,9 +1767,10 @@ async function processWhatsAppExpenseMessage(
          FROM work_projects p
          INNER JOIN project_client_access access ON access.project_id = p.id
          WHERE access.user_id = ? AND p.status <> 'archived'
-         ORDER BY p.name, p.id`,
+         ORDER BY p.name, p.id
+         LIMIT ?`,
       )
-        .bind(senderUser.id)
+        .bind(senderUser.id, MAX_PAGE_LIMIT)
         .all<{ id: number; name: string }>();
       projects = res.results.map((r) => ({ id: Number(r.id), name: String(r.name) }));
     }
@@ -1972,9 +1982,10 @@ async function handleWhatsAppUploadToken(
          FROM companies c
          INNER JOIN company_whatsapp_links wl ON wl.company_id = c.id
          WHERE wl.device_id = ? AND c.active = 1
-         ORDER BY c.trade_name, c.id`,
+         ORDER BY c.trade_name, c.id
+         LIMIT ?`,
       )
-        .bind(String(pending.device_id))
+        .bind(String(pending.device_id), MAX_PAGE_LIMIT)
         .all<{ id: number; trade_name: string; legal_name: string; logo_data_url: string }>();
 
       const companies = linkedCompanies.results.length
@@ -1982,7 +1993,7 @@ async function handleWhatsAppUploadToken(
         : pending.company_id != null
           ? (
               await env.DB.prepare(
-                "SELECT id, trade_name, legal_name, logo_data_url FROM companies WHERE id = ? AND active = 1",
+                "SELECT id, trade_name, legal_name, logo_data_url FROM companies WHERE id = ? AND active = 1 LIMIT 1",
               )
                 .bind(Number(pending.company_id))
                 .all<{ id: number; trade_name: string; legal_name: string; logo_data_url: string }>()
@@ -2061,9 +2072,10 @@ async function handleWhatsAppUploadToken(
          FROM companies c
          INNER JOIN company_whatsapp_links wl ON wl.company_id = c.id
          WHERE wl.device_id = ? AND c.active = 1
-         ORDER BY c.trade_name, c.id`,
+         ORDER BY c.trade_name, c.id
+         LIMIT ?`,
       )
-        .bind(String(pending.device_id))
+        .bind(String(pending.device_id), MAX_PAGE_LIMIT)
         .all<{ id: number; trade_name: string; legal_name: string; logo_data_url: string }>();
 
       const companies = linkedCompanies.results.length
@@ -2071,7 +2083,7 @@ async function handleWhatsAppUploadToken(
         : pending.company_id != null
           ? (
               await env.DB.prepare(
-                "SELECT id, trade_name, legal_name, logo_data_url FROM companies WHERE id = ? AND active = 1",
+                "SELECT id, trade_name, legal_name, logo_data_url FROM companies WHERE id = ? AND active = 1 LIMIT 1",
               )
                 .bind(Number(pending.company_id))
                 .all<{ id: number; trade_name: string; legal_name: string; logo_data_url: string }>()

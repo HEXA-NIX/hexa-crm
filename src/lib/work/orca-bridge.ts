@@ -76,7 +76,7 @@ async function bridgeRequest<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  const data = await response.json().catch(() => ({}));
+  const data = (await response.json().catch(() => ({}))) as T & { error?: string };
   if (!response.ok) throw new Error(data?.error || `Puente Orca: HTTP ${response.status}`);
   return data as T;
 }

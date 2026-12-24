@@ -109,6 +109,48 @@ function remoteWriteUnavailable(): never {
   throw new Error("Esta escritura aún no está disponible en CRM central; no se ha guardado nada localmente.");
 }
 
+type PaginatedRpcPage<T> = {
+  items: T[];
+  next_cursor: string | null;
+  has_more: boolean;
+};
+
+type RpcPageInput = {
+  paginated: true;
+  cursor?: string;
+  limit: number;
+};
+
+const RPC_PAGE_LIMIT = 100;
+
+async function collectRpcPages<T>(
+  fetchPage: (page: RpcPageInput) => Promise<PaginatedRpcPage<T> | T[]>,
+): Promise<T[]> {
+  const all: T[] = [];
+  let cursor: string | null = null;
+  const seenCursors = new Set<string>();
+  do {
+    const pageArgs: RpcPageInput = cursor
+      ? { paginated: true, cursor, limit: RPC_PAGE_LIMIT }
+      : { paginated: true, limit: RPC_PAGE_LIMIT };
+    const result = await fetchPage(pageArgs);
+    if (Array.isArray(result)) {
+      return result;
+    }
+    if (Array.isArray(result?.items)) {
+      all.push(...result.items);
+    }
+    const nextCursor =
+      typeof result?.next_cursor === "string" && result.next_cursor ? result.next_cursor : null;
+    if (!result?.has_more || !nextCursor || seenCursors.has(nextCursor)) {
+      break;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  } while (true);
+  return all;
+}
+
 function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -126,7 +168,7 @@ async function localWhatsApp<T>(action: "status" | "login" | "logout" | "send" |
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
     body: JSON.stringify({ action, ...input }),
   });
-  const data = await response.json().catch(() => ({}));
+  const data = (await response.json().catch(() => ({}))) as T & { error?: string };
   if (!response.ok) throw new Error(data.error || "WhatsApp no está disponible");
   return data as T;
 }
@@ -284,7 +326,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
     });
 
     if (!response.ok) {
-      const errData = await response.json().catch(() => ({}));
+      const errData = (await response.json().catch(() => ({}))) as { error?: string };
       const errMsg = errData.error || `HTTP error! status: ${response.status}`;
       throw new Error(errMsg);
     }
@@ -344,10 +386,22 @@ export const api = {
   whatsappSend: (phone: string, message: string, confirmed = false) => WEB_DATA_MODE === "local" && !isTauri()
     ? localWhatsApp<{ ok: true; message_id?: string }>("send", { phone, message, confirmed })
     : call<{ ok: true; message_id?: string }>("whatsapp_send", { phone, message, confirmed }),
-  listUsers: () => call<AuthUser[]>("list_users"),
-  listEmployees: () => call<Employee[]>("list_employees"),
+  listUsers: () =>
+    collectRpcPages<AuthUser>((page) =>
+      call<PaginatedRpcPage<AuthUser> | AuthUser[]>("list_users", page),
+    ),
+  listEmployees: () =>
+    collectRpcPages<Employee>((page) =>
+      call<PaginatedRpcPage<Employee> | Employee[]>("list_employees", page),
+    ),
   upsertEmployee: (input: EmployeeInput) => call<Employee>("upsert_employee", { input }),
-  listPayrolls: (employeeId?: number | null) => call<Payroll[]>("list_payrolls", employeeId == null ? undefined : { employee_id: employeeId }),
+  listPayrolls: (employeeId?: number | null) =>
+    collectRpcPages<Payroll>((page) =>
+      call<PaginatedRpcPage<Payroll> | Payroll[]>(
+        "list_payrolls",
+        employeeId == null ? page : { employee_id: employeeId, ...page },
+      ),
+    ),
   upsertPayroll: (input: PayrollInput) => call<Payroll>("upsert_payroll", { input }),
   upsertUser: (input: UserInput) => call<CreateUserResult>("upsert_user", { input }),
   changeOwnPin: (currentPin: string, newPin: string) =>
@@ -357,20 +411,44 @@ export const api = {
       current_password: currentPassword,
       new_password: newPassword,
     }),
-  portalListProjects: () => call<ClientPortalProject[]>("portal_list_projects"),
+  portalListProjects: () =>
+    collectRpcPages<ClientPortalProject>((page) =>
+      call<PaginatedRpcPage<ClientPortalProject> | ClientPortalProject[]>(
+        "portal_list_projects",
+        page,
+      ),
+    ),
   portalGetProject: (reference: string) => call<ClientPortalProject>("portal_get_project", { reference }),
   portalCreateRequest: (reference: string, input: Partial<WorkProjectRequest>) => call<WorkProjectRequest>("portal_create_request", { reference, input }),
   portalAddRequestMessage: (reference: string, requestId: string, text: string) => call<WorkProjectRequest>("portal_add_request_message", { reference, request_id: requestId, text }),
   portalValidateTask: (reference: string, taskId: number, decision: "approved" | "changes_requested", message = "") => call<ClientPortalProject>("portal_validate_task", { reference, task_id: taskId, decision, message }),
 
-  listProducts: async (activeOnly = true) => remoteOperatorConfig ? (await remoteOperatorApi.products(requireRemoteConfig(), getToken() ?? "")).filter((product) => !activeOnly || product.active) : call<Product[]>("list_products", { active_only: activeOnly }),
+  listProducts: async (activeOnly = true) =>
+    remoteOperatorConfig
+      ? (await remoteOperatorApi.products(requireRemoteConfig(), getToken() ?? "")).filter(
+          (product) => !activeOnly || product.active,
+        )
+      : collectRpcPages<Product>((page) =>
+          call<PaginatedRpcPage<Product> | Product[]>("list_products", {
+            active_only: activeOnly,
+            ...page,
+          }),
+        ),
   upsertProduct: (input: ProductInput) => remoteOperatorConfig ? remoteOperatorApi.saveProduct(requireRemoteConfig(), getToken() ?? "", input) : call<Product>("upsert_product", { input }),
-  listSuppliers: () => call<Supplier[]>("list_suppliers"),
+  listSuppliers: () =>
+    collectRpcPages<Supplier>((page) =>
+      call<PaginatedRpcPage<Supplier> | Supplier[]>("list_suppliers", page),
+    ),
   upsertSupplier: (input: SupplierInput) => call<Supplier>("upsert_supplier", { input }),
   adjustStock: (productId: number, delta: number, reason: string) => remoteOperatorConfig ? remoteWriteUnavailable() : call<Product>("adjust_stock", { product_id: productId, delta, reason }),
   listCustomers: (companyId?: number | null) => remoteOperatorConfig
     ? remoteOperatorApi.customers(requireRemoteConfig(), getToken() ?? "")
-    : call<Customer[]>("list_customers", companyId == null ? undefined : { company_id: companyId }),
+    : collectRpcPages<Customer>((page) =>
+        call<PaginatedRpcPage<Customer> | Customer[]>(
+          "list_customers",
+          companyId == null ? page : { company_id: companyId, ...page },
+        ),
+      ),
   upsertCustomer: (input: CustomerInput) => remoteOperatorConfig ? remoteOperatorApi.saveCustomer(requireRemoteConfig(), getToken() ?? "", input) : call<Customer>("upsert_customer", { input }),
   createSale: (lines: SaleLineInput[], customerId?: number | null, notes?: string) =>
     remoteOperatorConfig ? remoteOperatorApi.createSale(requireRemoteConfig(), getToken() ?? "", lines, customerId ?? null, notes ?? "") : call<Sale>("create_sale", {
@@ -378,34 +456,62 @@ export const api = {
       customer_id: customerId ?? null,
       notes: notes ?? "",
     }),
-  listSales: () => remoteOperatorConfig ? remoteOperatorApi.sales(requireRemoteConfig(), getToken() ?? "") : call<Sale[]>("list_sales"),
+  listSales: () => remoteOperatorConfig ? remoteOperatorApi.sales(requireRemoteConfig(), getToken() ?? "") : collectRpcPages<Sale>((page) =>
+    call<PaginatedRpcPage<Sale> | Sale[]>("list_sales", page),
+  ),
   getSale: (id: number) => remoteOperatorConfig ? remoteWriteUnavailable() : call<Sale>("get_sale", { id }),
   cancelSale: (id: number) => remoteOperatorConfig ? remoteWriteUnavailable() : call<Sale>("cancel_sale", { id }),
   returnSaleLines: (id: number, lines: { line_id: number; qty: number }[]) =>
     remoteOperatorConfig ? remoteWriteUnavailable() : call<Sale>("return_sale_lines", { id, lines }),
-  listCashMovements: () => remoteOperatorConfig ? remoteWriteUnavailable() : call<CashMovement[]>("list_cash_movements"),
+  listCashMovements: () => remoteOperatorConfig ? remoteWriteUnavailable() : collectRpcPages<CashMovement>((page) =>
+    call<PaginatedRpcPage<CashMovement> | CashMovement[]>("list_cash_movements", page),
+  ),
   createCashMovement: (input: CashInput) => remoteOperatorConfig ? remoteWriteUnavailable() : call<CashMovement>("create_cash_movement", { input }),
   syncProjectGrantIncome: (input: ProjectGrantIncomeInput) => remoteOperatorConfig ? remoteWriteUnavailable() : call<CashMovement | null>("sync_project_grant_income", { input }),
   syncCompanyFinancingIncome: (input: CompanyFinancingIncomeInput) => remoteOperatorConfig ? remoteWriteUnavailable() : call<CashMovement | null>("sync_company_financing_income", { input }),
-  listExpenseDocuments: () => call<ExpenseDocument[]>("list_expense_documents"),
+  listExpenseDocuments: () =>
+    collectRpcPages<ExpenseDocument>((page) =>
+      call<PaginatedRpcPage<ExpenseDocument> | ExpenseDocument[]>("list_expense_documents", page),
+    ),
   upsertExpenseDocument: (input: ExpenseDocumentInput) => call<ExpenseDocument>("upsert_expense_document", { input }),
   reanalyzeExpenseDocument: (id: number) => call<ExpenseDocument>("reanalyze_expense_document", { id }),
   approveExpenseDocument: (id: number) => call<ExpenseDocument>("approve_expense_document", { id }),
-  listInvoices: () => call<Invoice[]>("list_invoices"),
+  listInvoices: () =>
+    collectRpcPages<Invoice>((page) =>
+      call<PaginatedRpcPage<Invoice> | Invoice[]>("list_invoices", page),
+    ),
   issueInvoice: (input: InvoiceInput) => call<Invoice>("issue_invoice", { input }),
   cancelInvoice: (id: number) => call<Invoice>("cancel_invoice", { id }),
-  listBudgets: () => call<Budget[]>("list_budgets"),
+  listBudgets: () =>
+    collectRpcPages<Budget>((page) =>
+      call<PaginatedRpcPage<Budget> | Budget[]>("list_budgets", page),
+    ),
   getBudget: (id: number) => call<Budget>("get_budget", { id }),
   upsertBudget: (input: BudgetInput) => call<Budget>("upsert_budget", { input }),
   updateBudgetStatus: (id: number, status: BudgetStatus) => call<Budget>("update_budget_status", { id, status }),
   convertBudgetToInvoice: (id: number) => call<{ budget: Budget; invoice: Invoice }>("convert_budget_to_invoice", { id }),
   reopenInvoicedBudget: (id: number) => call<Budget>("reopen_invoiced_budget", { id }),
   deleteBudget: (id: number) => call<void>("delete_budget", { id }),
-  listInvoicePayments: (invoiceId: number) => call<InvoicePayment[]>("list_invoice_payments", { invoice_id: invoiceId }),
+  listInvoicePayments: (invoiceId: number) =>
+    collectRpcPages<InvoicePayment>((page) =>
+      call<PaginatedRpcPage<InvoicePayment> | InvoicePayment[]>("list_invoice_payments", {
+        invoice_id: invoiceId,
+        ...page,
+      }),
+    ),
   addInvoicePayment: (input: InvoicePaymentInput) => call<InvoicePayment>("add_invoice_payment", { input }),
-  listExpensePayments: (expenseId: number) => call<ExpensePayment[]>("list_expense_payments", { expense_id: expenseId }),
+  listExpensePayments: (expenseId: number) =>
+    collectRpcPages<ExpensePayment>((page) =>
+      call<PaginatedRpcPage<ExpensePayment> | ExpensePayment[]>("list_expense_payments", {
+        expense_id: expenseId,
+        ...page,
+      }),
+    ),
   addExpensePayment: (input: ExpensePaymentInput) => call<ExpensePayment>("add_expense_payment", { input }),
-  listVerifactuRecords: () => call<VerifactuRecord[]>("list_verifactu_records"),
+  listVerifactuRecords: () =>
+    collectRpcPages<VerifactuRecord>((page) =>
+      call<PaginatedRpcPage<VerifactuRecord> | VerifactuRecord[]>("list_verifactu_records", page),
+    ),
   verifyVerifactuChain: () => call<{ ok: boolean; error?: string }>("verify_verifactu_chain"),
   syncWhatsAppExpense: async (kind: ExpenseDocument["kind"] = "invoice") => {
     if (WEB_DATA_MODE === "local" && !isTauri()) {
@@ -492,7 +598,13 @@ export const api = {
   preMigrationBackup: (reason: string) =>
     call<unknown>("pre_migration_backup", { reason }),
   restoreBackup: (raw: unknown) => call<{ imported: Record<string, number> }>("restore_backup", { raw }),
-  listCompanies: (includeAll = false) => call<Company[]>("list_companies", { include_all: includeAll }),
+  listCompanies: (includeAll = false) =>
+    collectRpcPages<Company>((page) =>
+      call<PaginatedRpcPage<Company> | Company[]>("list_companies", {
+        include_all: includeAll,
+        ...page,
+      }),
+    ),
   getActiveCompany: () => call<Company | null>("get_active_company"),
   setActiveCompany: (companyId: number) =>
     call<Company>("set_active_company", { company_id: companyId }),
@@ -544,7 +656,14 @@ export const api = {
     call<PluginAuditLogEntry[]>("list_plugin_logs", { plugin_key: pluginKey, limit }),
   supportsWorkManagement,
   listWorkProjects: (statusFilter?: string) =>
-    remoteOperatorConfig ? remoteWriteUnavailable() : call<WorkProject[]>("list_work_projects", { status_filter: statusFilter }),
+    remoteOperatorConfig
+      ? remoteWriteUnavailable()
+      : collectRpcPages<WorkProject>((page) =>
+          call<PaginatedRpcPage<WorkProject> | WorkProject[]>("list_work_projects", {
+            status_filter: statusFilter,
+            ...page,
+          }),
+        ),
   getWorkProject: (reference: number | string) =>
     remoteOperatorConfig ? remoteWriteUnavailable() : call<WorkProject>("get_work_project", { reference }),
   upsertWorkProject: (input: WorkProjectInput) =>
@@ -555,7 +674,14 @@ export const api = {
     remoteOperatorConfig ? remoteWriteUnavailable() : call<number>("delete_project_work_items", { project_id: projectId, item_ids: itemIds }),
 
   list_work_projects: (statusFilter?: string) =>
-    remoteOperatorConfig ? remoteWriteUnavailable() : call<WorkProject[]>("list_work_projects", { status_filter: statusFilter }),
+    remoteOperatorConfig
+      ? remoteWriteUnavailable()
+      : collectRpcPages<WorkProject>((page) =>
+          call<PaginatedRpcPage<WorkProject> | WorkProject[]>("list_work_projects", {
+            status_filter: statusFilter,
+            ...page,
+          }),
+        ),
   get_work_project: (reference: number | string) =>
     remoteOperatorConfig ? remoteWriteUnavailable() : call<WorkProject>("get_work_project", { reference }),
   upsert_work_project: (input: WorkProjectInput) =>
@@ -566,7 +692,14 @@ export const api = {
     remoteOperatorConfig ? remoteWriteUnavailable() : call<number>("delete_project_work_items", { project_id: projectId, item_ids: itemIds }),
 
   listWorkItems: (filters?: WorkItemFilters) =>
-    remoteOperatorConfig ? remoteWriteUnavailable() : call<WorkItem[]>("list_work_items", { filters }),
+    remoteOperatorConfig
+      ? remoteWriteUnavailable()
+      : collectRpcPages<WorkItem>((page) =>
+          call<PaginatedRpcPage<WorkItem> | WorkItem[]>("list_work_items", {
+            filters,
+            ...page,
+          }),
+        ),
   upsertWorkItem: (input: WorkItemInput) =>
     remoteOperatorConfig ? remoteWriteUnavailable() : call<WorkItem>("upsert_work_item", { input }),
   submitTaskForClientValidation: (taskId: number) =>
@@ -574,7 +707,11 @@ export const api = {
   archiveWorkItem: (id: number) =>
     remoteOperatorConfig ? remoteWriteUnavailable() : call<WorkItem>("archive_work_item", { id }),
   listWorkCategories: () =>
-    remoteOperatorConfig ? remoteWriteUnavailable() : call<WorkCategory[]>("list_work_categories"),
+    remoteOperatorConfig
+      ? remoteWriteUnavailable()
+      : collectRpcPages<WorkCategory>((page) =>
+          call<PaginatedRpcPage<WorkCategory> | WorkCategory[]>("list_work_categories", page),
+        ),
   upsertWorkCategory: (input: { id?: number | null; name: string; color?: string }) =>
     remoteOperatorConfig ? remoteWriteUnavailable() : call<WorkCategory>("upsert_work_category", { input }),
   renameWorkCategory: (id: number, name: string) =>
@@ -586,30 +723,88 @@ export const api = {
   archiveWorkCategory: (id: number) =>
     remoteOperatorConfig ? remoteWriteUnavailable() : call<WorkCategory>("archive_work_category", { id }),
   listWorkMembers: () =>
-    remoteOperatorConfig ? remoteWriteUnavailable() : call<WorkMember[]>("list_work_members"),
+    remoteOperatorConfig
+      ? remoteWriteUnavailable()
+      : collectRpcPages<WorkMember>((page) =>
+          call<PaginatedRpcPage<WorkMember> | WorkMember[]>("list_work_members", page),
+        ),
   captureDashboardAlert: (input: { alertId: string; title: string; detail: string; href: string }) =>
     remoteOperatorConfig ? remoteWriteUnavailable() : call<WorkItem>("capture_dashboard_alert", { input }),
   listWarehouses: () =>
-    remoteOperatorConfig ? remoteWriteUnavailable() : call<Warehouse[]>("list_warehouses"),
+    remoteOperatorConfig
+      ? remoteWriteUnavailable()
+      : collectRpcPages<Warehouse>((page) =>
+          call<PaginatedRpcPage<Warehouse> | Warehouse[]>("list_warehouses", page),
+        ),
   listStockLocations: (warehouseId?: number) =>
-    remoteOperatorConfig ? remoteWriteUnavailable() : call<StockLocation[]>("list_stock_locations", { warehouse_id: warehouseId }),
+    remoteOperatorConfig
+      ? remoteWriteUnavailable()
+      : collectRpcPages<StockLocation>((page) =>
+          call<PaginatedRpcPage<StockLocation> | StockLocation[]>("list_stock_locations", {
+            warehouse_id: warehouseId,
+            ...page,
+          }),
+        ),
   listStockBalances: (filters?: { product_id?: number; location_id?: number }) =>
-    remoteOperatorConfig ? remoteWriteUnavailable() : call<StockBalance[]>("list_stock_balances", { filters }),
+    remoteOperatorConfig
+      ? remoteWriteUnavailable()
+      : collectRpcPages<StockBalance>((page) =>
+          call<PaginatedRpcPage<StockBalance> | StockBalance[]>("list_stock_balances", {
+            filters,
+            ...page,
+          }),
+        ),
   listInventoryMovements: (filters?: { product_id?: number; location_id?: number; limit?: number }) =>
-    remoteOperatorConfig ? remoteWriteUnavailable() : call<InventoryMovement[]>("list_inventory_movements", { filters }),
+    remoteOperatorConfig
+      ? remoteWriteUnavailable()
+      : filters?.limit != null
+        ? call<InventoryMovement[]>("list_inventory_movements", { filters })
+        : collectRpcPages<InventoryMovement>((page) =>
+            call<PaginatedRpcPage<InventoryMovement> | InventoryMovement[]>(
+              "list_inventory_movements",
+              { filters, ...page },
+            ),
+          ),
   createInventoryMovement: (input: CreateInventoryMovementInput) =>
     remoteOperatorConfig ? remoteWriteUnavailable() : call<InventoryMovement>("create_inventory_movement", { input }),
   reverseInventoryMovement: (movementId: number, reason?: string) =>
     remoteOperatorConfig ? remoteWriteUnavailable() : call<InventoryMovement>("reverse_inventory_movement", { movement_id: movementId, reason }),
 
   list_warehouses: () =>
-    remoteOperatorConfig ? remoteWriteUnavailable() : call<Warehouse[]>("list_warehouses"),
+    remoteOperatorConfig
+      ? remoteWriteUnavailable()
+      : collectRpcPages<Warehouse>((page) =>
+          call<PaginatedRpcPage<Warehouse> | Warehouse[]>("list_warehouses", page),
+        ),
   list_stock_locations: (warehouse_id?: number) =>
-    remoteOperatorConfig ? remoteWriteUnavailable() : call<StockLocation[]>("list_stock_locations", { warehouse_id }),
+    remoteOperatorConfig
+      ? remoteWriteUnavailable()
+      : collectRpcPages<StockLocation>((page) =>
+          call<PaginatedRpcPage<StockLocation> | StockLocation[]>("list_stock_locations", {
+            warehouse_id,
+            ...page,
+          }),
+        ),
   list_stock_balances: (filters?: { product_id?: number; location_id?: number }) =>
-    remoteOperatorConfig ? remoteWriteUnavailable() : call<StockBalance[]>("list_stock_balances", { filters }),
+    remoteOperatorConfig
+      ? remoteWriteUnavailable()
+      : collectRpcPages<StockBalance>((page) =>
+          call<PaginatedRpcPage<StockBalance> | StockBalance[]>("list_stock_balances", {
+            filters,
+            ...page,
+          }),
+        ),
   list_inventory_movements: (filters?: { product_id?: number; location_id?: number; limit?: number }) =>
-    remoteOperatorConfig ? remoteWriteUnavailable() : call<InventoryMovement[]>("list_inventory_movements", { filters }),
+    remoteOperatorConfig
+      ? remoteWriteUnavailable()
+      : filters?.limit != null
+        ? call<InventoryMovement[]>("list_inventory_movements", { filters })
+        : collectRpcPages<InventoryMovement>((page) =>
+            call<PaginatedRpcPage<InventoryMovement> | InventoryMovement[]>(
+              "list_inventory_movements",
+              { filters, ...page },
+            ),
+          ),
   create_inventory_movement: (input: CreateInventoryMovementInput) =>
     remoteOperatorConfig ? remoteWriteUnavailable() : call<InventoryMovement>("create_inventory_movement", { input }),
   reverse_inventory_movement: (movement_id: number, reason?: string) =>

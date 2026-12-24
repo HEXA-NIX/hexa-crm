@@ -96,6 +96,35 @@ gh release view TAG --repo HEXA-NIX/hexa-crm --json isDraft,isPrerelease
 Devuelve código/assets a ese tag, pero **no revierte migraciones D1**; evalúa
 el schema antes de llamarlo rollback.
 
+### Matriz de compatibilidad Cloudflare Workers (pre vs. post `2026-11-17`) y rollback (<= 15 min)
+
+| Aspecto de runtime | Pre `2026-11-17` (`2026-07-30`) | Post `2026-11-17` (`2026-12-17`, actual) | Impacto en `hexa-crm` |
+|--------------------|----------------------------------|-------------------------------------------|------------------------|
+| **Tipos `Env`** | Interfaz manual en `workers/cloudflare/src/types.ts` | Generados con `npm run cf:types` → `workers/cloudflare/worker-configuration.d.ts` (`Cloudflare.Env`), verificados en CI con `--check` | 0 drift entre `wrangler.jsonc` y TypeScript; secretos opcionales conservados |
+| **`compatibility_flags`** | Implícitos por fecha | Declarados explícitamente (`"compatibility_flags": []` en `workers/cloudflare/wrangler.jsonc`) | Comportamiento determinista entre `wrangler dev`, CI y despliegue |
+| **ESM y *top-level await*** | Evaluación estándar de módulos ESM | Sin cambios incompatibles en `workers/cloudflare/src/*` (sin *top-level await* ni estado mutable global no seguro) | Arranque de isolate idéntico y reproducible |
+| **`Request.signal`** | Señal de aborto opcional/heredada | Propagación activa de `request.signal` en `index.ts`, `handlers/ai.ts`, `handlers/finance.ts` y `src/lib/ai/provider.ts` hacia `fetch` salientes (OpenAI/Ollama) y streams SSE | Cancelación limpia de cliente (`499`) sin promesas rechazadas ni fugas |
+| **Consultas D1 y límite 50 MB** | Consultas de colección sin `LIMIT` | Paginación keyset opt-in (`cursor`/`limit`, máx. `100`), proyecciones explícitas (sin `SELECT *` sobre `*_data_url`) y lotes acotados en `export_backup`/`vat_summary`/`model303_draft` | Sin truncamiento silencioso en clientes (auto-paginación en `client.ts`, `remote-operator.ts` y MCP) y respuestas seguras bajo 50 MB |
+
+**Procedimiento de rollback de `compatibility_date` / flags (<= 15 min):**
+
+1. **Revertir configuración de runtime (<= 3 min):**
+   - Restaurar `compatibility_date` (p. ej. `"2026-07-30"`) y `compatibility_flags` en `workers/cloudflare/wrangler.jsonc`.
+   - Regenerar tipos con `npm run cf:types` para mantener sincronizado `workers/cloudflare/worker-configuration.d.ts`.
+2. **Validar localmente antes de promover (<= 5 min):**
+   ```bash
+   npm run cf:types -- --check
+   npm run check && npm test && npm run build:cloudflare
+   WRANGLER_SEND_METRICS=false npm run test:d1-e2e
+   ```
+3. **Redesplegar Worker sin tocar D1 (<= 5 min):**
+   - Con autorización del release owner, lanzar el workflow `cloudflare-stable-release.yml` sobre el tag estable previo (o `npx wrangler rollback --config workers/cloudflare/wrangler.jsonc` / `npx wrangler deploy --config workers/cloudflare/wrangler.jsonc --keep-vars` desde el commit revertido).
+   - Confirmar salud y rutas críticas:
+     ```bash
+     curl -fsS https://crm.nix-0.com/api/v1/health
+     ```
+   - Este rollback de código/runtime **no** requiere revertir migraciones D1.
+
 ## Despliegue Incus/PostgreSQL (modo central alternativo)
 
 Este camino corresponde al runtime Node central con PostgreSQL. No es el
