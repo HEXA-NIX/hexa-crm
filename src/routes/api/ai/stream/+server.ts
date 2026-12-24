@@ -53,7 +53,7 @@ export const POST: RequestHandler = async ({ request, url: requestUrl }) => {
   }
 
   try {
-    const { messages } = await request.json();
+    const { messages } = (await request.json()) as { messages?: unknown };
     if (!Array.isArray(messages)) {
       return new Response(JSON.stringify({ error: "Mensajes inválidos" }), {
         status: 400,
@@ -98,7 +98,9 @@ export const POST: RequestHandler = async ({ request, url: requestUrl }) => {
     });
 
     if (target.provider !== "ollama" || !target.configured) {
-      return await streamAiChat(aiConfig, systemPrompt, messages as AiMessage[]);
+      return await streamAiChat(aiConfig, systemPrompt, messages as AiMessage[], fetch, {
+        signal: request.signal,
+      });
     }
 
     const payloadMsgs = [

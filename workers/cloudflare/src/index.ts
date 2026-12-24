@@ -52,6 +52,11 @@ export const SUPPORTED_RPC_COMMANDS: ReadonlySet<string> = new Set([
   ...AI_COMMANDS,
 ]);
 
+function isAbortCause(cause: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  return cause instanceof Error && cause.name === "AbortError";
+}
+
 async function handleRpc(request: Request, env: Env): Promise<Response> {
   let payload: { cmd?: unknown; args?: unknown };
   try {
@@ -130,12 +135,18 @@ async function handleRpc(request: Request, env: Env): Promise<Response> {
     if (cause instanceof HttpError) {
       return errorResponse(cause.message, cause.status, cause.code ? { code: cause.code } : undefined);
     }
+    if (isAbortCause(cause, request.signal)) {
+      return errorResponse("Solicitud cancelada", 499);
+    }
     return errorResponse(cause instanceof Error ? cause.message : "Error interno", 500);
   }
 }
 
 export default {
   async fetch(request: Request, env: Env, _ctx?: ExecutionContext): Promise<Response> {
+    if (request.signal?.aborted) {
+      return errorResponse("Solicitud cancelada", 499);
+    }
     const url = new URL(request.url);
     try {
       if (url.pathname === "/api/health") {
@@ -199,6 +210,9 @@ export default {
     } catch (cause) {
       if (cause instanceof HttpError) {
         return errorResponse(cause.message, cause.status, cause.code ? { code: cause.code } : undefined);
+      }
+      if (isAbortCause(cause, request.signal)) {
+        return errorResponse("Solicitud cancelada", 499);
       }
       return errorResponse(cause instanceof Error ? cause.message : "Error interno", 500);
     }

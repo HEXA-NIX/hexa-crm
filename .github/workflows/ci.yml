@@ -42,6 +42,9 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - run: npx wrangler types workers/cloudflare/worker-configuration.d.ts -c workers/cloudflare/wrangler.jsonc --check
+        env:
+          WRANGLER_SEND_METRICS: "false"
       - run: npm run build:cloudflare
       - run: npm run test:d1-e2e
         env:

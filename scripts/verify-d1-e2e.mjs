@@ -420,6 +420,114 @@ try {
     throw new Error(`CF operator/sales GET failed: ${opSales.status} ${opSales.text}`);
   }
 
+  // M5 (#81): Multi-page cursor pagination in real D1 (RPC + /api/v1/operator/products)
+  for (const sku of ["D1-PAG-01", "D1-PAG-02", "D1-PAG-03"]) {
+    const p = await req("/api/rpc", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({
+        cmd: "upsert_product",
+        args: {
+          input: {
+            sku,
+            name: `Producto Paginación ${sku}`,
+            stock: 5,
+            min_stock: 1,
+            cost_cents: 100,
+            price_cents: 500,
+            vat_rate: 21,
+            publication_status: "published",
+            sales_policy: "own_stock",
+            active: true,
+          },
+        },
+      }),
+    });
+    if (p.status !== 200 || !p.json?.id) {
+      throw new Error(`upsert_product(${sku}) failed: ${p.status} ${p.text}`);
+    }
+  }
+
+  const fullProdList = await req("/api/rpc", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ cmd: "list_products", args: { active_only: false } }),
+  });
+  if (fullProdList.status !== 200 || !Array.isArray(fullProdList.json) || fullProdList.json.length < 4) {
+    throw new Error(`Full list_products failed: ${fullProdList.status} ${fullProdList.text}`);
+  }
+
+  const pagedIds = [];
+  let rpcCursor = null;
+  let rpcPageCount = 0;
+  do {
+    const pageRes = await req("/api/rpc", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({
+        cmd: "list_products",
+        args: rpcCursor
+          ? { active_only: false, paginated: true, limit: 2, cursor: rpcCursor }
+          : { active_only: false, paginated: true, limit: 2 },
+      }),
+    });
+    if (pageRes.status !== 200 || !Array.isArray(pageRes.json?.items)) {
+      throw new Error(`Paginated list_products failed: ${pageRes.status} ${pageRes.text}`);
+    }
+    if (pageRes.json.items.length > 2) {
+      throw new Error(`Paginated list_products exceeded limit=2: ${pageRes.json.items.length}`);
+    }
+    for (const item of pageRes.json.items) {
+      if (item.company_id !== 1) {
+        throw new Error(`Cross-tenant product leaked into company 1 page: ${JSON.stringify(item)}`);
+      }
+      pagedIds.push(item.id);
+    }
+    rpcPageCount += 1;
+    rpcCursor = pageRes.json.has_more ? pageRes.json.next_cursor : null;
+  } while (rpcCursor);
+
+  if (
+    rpcPageCount < 2 ||
+    pagedIds.length !== fullProdList.json.length ||
+    new Set(pagedIds).size !== fullProdList.json.length
+  ) {
+    throw new Error(
+      `RPC cursor pagination mismatch: pages=${rpcPageCount}, collected=${pagedIds.length}, expected=${fullProdList.json.length}`,
+    );
+  }
+
+  const opPagedIds = [];
+  let opCursor = null;
+  let opPageCount = 0;
+  do {
+    const opUrl = opCursor
+      ? `/api/v1/operator/products?limit=2&cursor=${encodeURIComponent(opCursor)}`
+      : "/api/v1/operator/products?limit=2";
+    const opPage = await req(opUrl, { headers: opAuth });
+    if (opPage.status !== 200 || !Array.isArray(opPage.json?.data)) {
+      throw new Error(`Operator paginated products failed: ${opPage.status} ${opPage.text}`);
+    }
+    if (opPage.json.data.length > 2) {
+      throw new Error(`Operator paginated products exceeded limit=2: ${opPage.json.data.length}`);
+    }
+    for (const item of opPage.json.data) {
+      opPagedIds.push(item.id);
+    }
+    opPageCount += 1;
+    opCursor = opPage.json.has_more ? opPage.json.next_cursor : null;
+  } while (opCursor);
+
+  if (
+    opPageCount < 2 ||
+    opPagedIds.length !== fullProdList.json.length ||
+    new Set(opPagedIds).size !== fullProdList.json.length
+  ) {
+    throw new Error(
+      `Operator cursor pagination mismatch: pages=${opPageCount}, collected=${opPagedIds.length}, expected=${fullProdList.json.length}`,
+    );
+  }
+
   const aiHealth = await req("/api/rpc", { method: "POST", headers: auth, body: JSON.stringify({ cmd: "ollama_health", args: {} }) });
   if (aiHealth.status !== 200 || aiHealth.json?.provider !== "unconfigured") {
     throw new Error(`Expected ollama_health provider=unconfigured, got ${aiHealth.status} ${aiHealth.text}`);
@@ -630,6 +738,37 @@ try {
   if (comp2.status !== 200 || !comp2.json?.id) throw new Error(`create_company failed: ${comp2.status} ${comp2.text}`);
   const sw = await rpc("set_active_company", { company_id: comp2.json.id });
   if (sw.status !== 200) throw new Error(`set_active_company failed: ${sw.status} ${sw.text}`);
+
+  // M5 (#89 + #81): Empty company in real D1 returns HTTP 200 [] / { items: [], next_cursor: null, has_more: false } (distinct from 500/501)
+  for (const emptyCmd of [
+    "list_products",
+    "list_suppliers",
+    "list_customers",
+    "list_sales",
+    "list_cash_movements",
+    "list_stock_balances",
+    "list_inventory_movements",
+    "list_expense_documents",
+    "list_invoices",
+    "list_budgets",
+  ]) {
+    const emptyArrRes = await rpc(emptyCmd, {});
+    if (emptyArrRes.status !== 200 || !Array.isArray(emptyArrRes.json) || emptyArrRes.json.length !== 0) {
+      throw new Error(`Empty company ${emptyCmd} expected 200 [], got ${emptyArrRes.status} ${emptyArrRes.text}`);
+    }
+    const emptyPagedRes = await rpc(emptyCmd, { paginated: true, limit: 10 });
+    if (
+      emptyPagedRes.status !== 200 ||
+      !Array.isArray(emptyPagedRes.json?.items) ||
+      emptyPagedRes.json.items.length !== 0 ||
+      emptyPagedRes.json.next_cursor !== null ||
+      emptyPagedRes.json.has_more !== false
+    ) {
+      throw new Error(
+        `Empty company paginated ${emptyCmd} expected 200 empty envelope, got ${emptyPagedRes.status} ${emptyPagedRes.text}`,
+      );
+    }
+  }
   const cProj = await rpc("upsert_work_project", {
     input: { name: "Portal D1 E2E", project_type: "client", status: "active" },
   });

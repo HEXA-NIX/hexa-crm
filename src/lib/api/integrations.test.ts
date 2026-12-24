@@ -187,7 +187,7 @@ describe("Integraciones Externas Backend-a-Backend (HMAC & Outbox Events)", () =
       } as any);
 
       expect(invalidRes.status).toBe(401);
-      const invalidJson = await invalidRes.json();
+      const invalidJson = (await invalidRes.json()) as { code?: string };
       expect(invalidJson.code).toBe("invalid_signature");
 
       // 2. Valid HMAC signature -> opens SSE stream

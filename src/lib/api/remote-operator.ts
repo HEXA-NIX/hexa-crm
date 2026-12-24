@@ -32,23 +32,57 @@ export async function remoteOperatorLogin(config: RemoteOperatorConfig, username
   return { user: asUser(data.operator), token: data.token, companies: [], active_company_id: null };
 }
 
+const OPERATOR_PAGE_LIMIT = 100;
+
+type OperatorPage<T> = {
+  data: T[];
+  next_cursor?: string | null;
+  has_more?: boolean;
+};
+
+async function collectOperatorPages<T>(
+  config: RemoteOperatorConfig,
+  token: string,
+  path: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<T[]> {
+  const all: T[] = [];
+  let cursor: string | null = null;
+  const seenCursors = new Set<string>();
+  do {
+    const params = new URLSearchParams({ limit: String(OPERATOR_PAGE_LIMIT) });
+    if (cursor) params.set("cursor", cursor);
+    const page = await request<OperatorPage<T>>(
+      config,
+      token,
+      `${path}?${params.toString()}`,
+      fetchImpl,
+    );
+    if (Array.isArray(page?.data)) {
+      all.push(...page.data);
+    }
+    const nextCursor =
+      typeof page?.next_cursor === "string" && page.next_cursor ? page.next_cursor : null;
+    if (!page?.has_more || !nextCursor || seenCursors.has(nextCursor)) {
+      break;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  } while (true);
+  return all;
+}
+
 export const remoteOperatorApi = {
   me: async (config: RemoteOperatorConfig, token: string, fetchImpl?: typeof fetch) => {
     const data = await request<{ operator: RemoteLogin["operator"] }>(config, token, "/me", fetchImpl);
     return asUser(data.operator);
   },
-  products: async (config: RemoteOperatorConfig, token: string, fetchImpl?: typeof fetch) => {
-    const data = await request<{ data: Product[] }>(config, token, "/products", fetchImpl);
-    return data.data;
-  },
-  customers: async (config: RemoteOperatorConfig, token: string, fetchImpl?: typeof fetch) => {
-    const data = await request<{ data: Customer[] }>(config, token, "/customers", fetchImpl);
-    return data.data;
-  },
-  sales: async (config: RemoteOperatorConfig, token: string, fetchImpl?: typeof fetch) => {
-    const data = await request<{ data: Sale[] }>(config, token, "/sales", fetchImpl);
-    return data.data;
-  },
+  products: async (config: RemoteOperatorConfig, token: string, fetchImpl?: typeof fetch) =>
+    collectOperatorPages<Product>(config, token, "/products", fetchImpl),
+  customers: async (config: RemoteOperatorConfig, token: string, fetchImpl?: typeof fetch) =>
+    collectOperatorPages<Customer>(config, token, "/customers", fetchImpl),
+  sales: async (config: RemoteOperatorConfig, token: string, fetchImpl?: typeof fetch) =>
+    collectOperatorPages<Sale>(config, token, "/sales", fetchImpl),
   dashboard: async (config: RemoteOperatorConfig, token: string, fetchImpl?: typeof fetch) =>
     request<DashboardStats & { synchronized_at: string }>(config, token, "/dashboard", fetchImpl),
   saveProduct: (config: RemoteOperatorConfig, token: string, input: ProductInput, fetchImpl?: typeof fetch) => mutate<Product>(config, token, "/products", input, fetchImpl),

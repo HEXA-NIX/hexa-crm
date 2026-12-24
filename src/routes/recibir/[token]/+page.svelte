@@ -41,7 +41,7 @@
     error = "";
     try {
       const response = await fetch(`/api/whatsapp/upload/${token()}`, { cache: "no-store" });
-      const body = await response.json().catch(() => ({}));
+      const body = (await response.json().catch(() => ({}))) as Partial<UploadData> & { error?: string };
       if (!response.ok) throw new Error(body.error || "Este enlace ya no está disponible.");
       data = body as UploadData;
       kind = data.kind_options.find((option) => option.value === "invoice")?.value ?? data.kind_options[0]?.value ?? "invoice";
@@ -63,7 +63,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ kind, company_id: companyId }),
       });
-      const body = await response.json().catch(() => ({}));
+      const body = (await response.json().catch(() => ({}))) as { error?: string };
       if (!response.ok) throw new Error(body.error || "No se pudo guardar el documento.");
       success = true;
     } catch (cause) {

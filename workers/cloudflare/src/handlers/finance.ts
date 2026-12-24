@@ -55,13 +55,19 @@ import {
 } from "../../../../src/lib/verifactu/records";
 import {
   assertRpcAccess,
+  collectAllKeysetPages,
+  decodeCursor,
   decryptSecret,
+  encodeCursor,
   extractExpenseFromImage,
   formatCompanyRow,
   HttpError,
+  MAX_PAGE_LIMIT,
   oauthMasterKey,
+  type PaginatedResult,
   parseJsonArray,
   parseJsonObject,
+  parsePaginationArgs,
   readSettings,
   requireActiveCompany,
   requireAdmin,
@@ -72,9 +78,59 @@ import type {
   AuthenticatedSession,
   CompanyRow,
   D1Database,
+  D1PreparedStatement,
   Env,
   RpcContext,
 } from "../types";
+
+const EXPENSE_DOC_COLUMNS = `id, company_id, status, kind, title, supplier_name, supplier_tax_id,
+  invoice_number, issued_at, accounting_date, deductible, deduction_period, due_at, project_id,
+  category, base_cents, vat_rate, vat_cents, withholding_cents, total_cents, paid_cents,
+  payment_status, currency, notes, attachments, source, source_phone, ocr_confidence,
+  created_by, created_at, updated_at, approved_at`;
+
+const EXPENSE_DOC_LITE_COLUMNS = `id, company_id, status, kind, title, supplier_name, supplier_tax_id,
+  invoice_number, issued_at, accounting_date, deductible, deduction_period, due_at, project_id,
+  category, base_cents, vat_rate, vat_cents, withholding_cents, total_cents, paid_cents,
+  payment_status, currency, notes, source, source_phone, ocr_confidence,
+  created_by, created_at, updated_at, approved_at`;
+
+const INVOICE_COLUMNS = `id, company_id, sale_id, project_id, rectifies_invoice_id, series, number,
+  kind, status, issued_at, operation_date, due_at, seller_legal_name, seller_nif, seller_trade_name,
+  customer_id, customer_name, customer_nif, customer_email, lines, base_cents, vat_cents,
+  irpf_rate, irpf_cents, total_cents, paid_cents, payment_status, notes, created_by,
+  created_at, updated_at`;
+
+const BUDGET_COLUMNS = `id, company_id, series, number, status, operation_date, due_at, customer_id,
+  customer_name, customer_nif, customer_email, project_explanation, lines, global_discount_type,
+  global_discount_value, discount_cents, base_cents, vat_cents, irpf_rate, irpf_cents,
+  total_cents, payment_method, account, tags, notes, invoice_id, created_by,
+  created_at, updated_at, accepted_at, rejected_at, converted_at`;
+
+const VERIFACTU_COLUMNS = `id, company_id, invoice_id, record_type, issuer_nif, issuer_name,
+  invoice_series, invoice_number, invoice_date, invoice_type, vat_cents, total_cents,
+  previous_hash, hash, generated_at, mode, status, qr_url, payload_json, error`;
+
+const FISCAL_PROFILE_COLUMNS = `company_id, invoice_series, regime, period, entity_type, tax_models,
+  tax_setup, profile_completed, irpf_enabled, default_irpf_rate, sii_enabled, verifactu_mode,
+  verifactu_software_id, verifactu_software_name, verifactu_software_version,
+  verifactu_producer_name, verifactu_producer_nif, updated_at`;
+
+async function queryPagedById<T extends Record<string, unknown>>(
+  buildStatement: (afterId: number, limit: number) => D1PreparedStatement,
+): Promise<T[]> {
+  const all: T[] = [];
+  let afterId = 0;
+  while (true) {
+    const page = await buildStatement(afterId, MAX_PAGE_LIMIT).all<T>();
+    all.push(...page.results);
+    if (page.results.length < MAX_PAGE_LIMIT) break;
+    const nextId = Number(page.results[page.results.length - 1]?.id ?? 0);
+    if (!Number.isFinite(nextId) || nextId <= afterId) break;
+    afterId = nextId;
+  }
+  return all;
+}
 
 export const FINANCE_COMMANDS: ReadonlySet<string> = new Set([
   "list_expense_documents",
@@ -814,12 +870,42 @@ export async function upsertExpenseDocumentRecord(
   return formatExpenseDocument(savedRow);
 }
 
-async function listExpenseDocuments(db: D1Database, companyId: number): Promise<ExpenseDocument[]> {
+async function listExpenseDocumentsPage(
+  db: D1Database,
+  companyId: number,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<ExpenseDocument>> {
+  const decoded = decodeCursor<{ created_at?: unknown; id?: unknown }>(cursor);
+  const clauses = ["company_id = ?"];
+  const params: unknown[] = [companyId];
+  if (decoded && typeof decoded.created_at === "string" && Number.isInteger(Number(decoded.id))) {
+    clauses.push("(created_at < ? OR (created_at = ? AND id < ?))");
+    params.push(decoded.created_at, decoded.created_at, Number(decoded.id));
+  }
+  params.push(limit + 1);
   const rows = await db
-    .prepare("SELECT * FROM expense_documents WHERE company_id = ? ORDER BY created_at DESC, id DESC")
-    .bind(companyId)
+    .prepare(
+      `SELECT ${EXPENSE_DOC_COLUMNS}
+       FROM expense_documents
+       WHERE ${clauses.join(" AND ")}
+       ORDER BY created_at DESC, id DESC
+       LIMIT ?`,
+    )
+    .bind(...params)
     .all<Record<string, unknown>>();
-  return rows.results.map(formatExpenseDocument);
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({ created_at: String(last.created_at ?? ""), id: Number(last.id) })
+      : null;
+  return {
+    items: slice.map(formatExpenseDocument),
+    next_cursor: nextCursor,
+    has_more: hasMore,
+  };
 }
 
 async function reanalyzeExpenseDocument(
@@ -827,6 +913,7 @@ async function reanalyzeExpenseDocument(
   companyId: number,
   userId: number,
   id: number,
+  signal?: AbortSignal,
 ): Promise<ExpenseDocument> {
   if (!Number.isInteger(id) || id <= 0) {
     throw new HttpError("Documento no encontrado.", 404);
@@ -854,6 +941,7 @@ async function reanalyzeExpenseDocument(
     env,
     settings,
     openaiOAuthToken: oauthToken || undefined,
+    signal,
   });
 
   const meaningful = Boolean(
@@ -983,18 +1071,43 @@ async function approveExpenseDocument(
   return formatExpenseDocument(updated);
 }
 
-async function listExpensePayments(
+async function listExpensePaymentsPage(
   db: D1Database,
   companyId: number,
   expenseId: number,
-): Promise<ExpensePayment[]> {
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<ExpensePayment>> {
+  const decoded = decodeCursor<{ paid_at?: unknown; id?: unknown }>(cursor);
+  const clauses = ["expense_id = ?", "company_id = ?"];
+  const params: unknown[] = [expenseId, companyId];
+  if (decoded && typeof decoded.paid_at === "string" && Number.isInteger(Number(decoded.id))) {
+    clauses.push("(paid_at < ? OR (paid_at = ? AND id < ?))");
+    params.push(decoded.paid_at, decoded.paid_at, Number(decoded.id));
+  }
+  params.push(limit + 1);
   const rows = await db
     .prepare(
-      "SELECT * FROM expense_payments WHERE expense_id = ? AND company_id = ? ORDER BY paid_at DESC, id DESC",
+      `SELECT id, expense_id, company_id, amount_cents, paid_at, method, notes, created_by
+       FROM expense_payments
+       WHERE ${clauses.join(" AND ")}
+       ORDER BY paid_at DESC, id DESC
+       LIMIT ?`,
     )
-    .bind(expenseId, companyId)
+    .bind(...params)
     .all<Record<string, unknown>>();
-  return rows.results.map(formatExpensePayment);
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({ paid_at: String(last.paid_at ?? ""), id: Number(last.id) })
+      : null;
+  return {
+    items: slice.map(formatExpensePayment),
+    next_cursor: nextCursor,
+    has_more: hasMore,
+  };
 }
 
 async function addExpensePayment(
@@ -1070,12 +1183,42 @@ async function addExpensePayment(
   return formatExpensePayment(paymentRow);
 }
 
-async function listInvoices(db: D1Database, companyId: number): Promise<Invoice[]> {
+async function listInvoicesPage(
+  db: D1Database,
+  companyId: number,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<Invoice>> {
+  const decoded = decodeCursor<{ issued_at?: unknown; id?: unknown }>(cursor);
+  const clauses = ["company_id = ?"];
+  const params: unknown[] = [companyId];
+  if (decoded && typeof decoded.issued_at === "string" && Number.isInteger(Number(decoded.id))) {
+    clauses.push("(issued_at < ? OR (issued_at = ? AND id < ?))");
+    params.push(decoded.issued_at, decoded.issued_at, Number(decoded.id));
+  }
+  params.push(limit + 1);
   const rows = await db
-    .prepare("SELECT * FROM invoices WHERE company_id = ? ORDER BY issued_at DESC, id DESC")
-    .bind(companyId)
+    .prepare(
+      `SELECT ${INVOICE_COLUMNS}
+       FROM invoices
+       WHERE ${clauses.join(" AND ")}
+       ORDER BY issued_at DESC, id DESC
+       LIMIT ?`,
+    )
+    .bind(...params)
     .all<Record<string, unknown>>();
-  return rows.results.map(formatInvoice);
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({ issued_at: String(last.issued_at ?? ""), id: Number(last.id) })
+      : null;
+  return {
+    items: slice.map(formatInvoice),
+    next_cursor: nextCursor,
+    has_more: hasMore,
+  };
 }
 
 async function issueInvoice(
@@ -1420,22 +1563,30 @@ async function issueInvoice(
     return formatInvoice(existingInvoice);
   }
 
-  const [companyRow, customerRow, linesRes, profileRow] = await Promise.all([
+  const [companyRow, customerRow, linesResults, profileRow] = await Promise.all([
     db.prepare("SELECT * FROM companies WHERE id = ?").bind(companyId).first<CompanyRow>(),
     saleRow.customer_id
       ? db
-          .prepare("SELECT * FROM customers WHERE id = ? AND company_id = ?")
+          .prepare("SELECT id, company_id, name, email, phone, nif, notes, created_at FROM customers WHERE id = ? AND company_id = ?")
           .bind(Number(saleRow.customer_id), companyId)
           .first<Record<string, unknown>>()
       : Promise.resolve(null),
+    queryPagedById((afterId, limit) =>
+      db
+        .prepare(
+          `SELECT sl.id, sl.sale_id, sl.product_id, sl.qty, sl.returned_qty, sl.unit_price_cents,
+                  sl.vat_rate, sl.line_base_cents, sl.line_vat_cents, sl.line_total_cents,
+                  p.name AS product_name
+           FROM sale_lines sl
+           JOIN products p ON p.id = sl.product_id
+           WHERE sl.sale_id = ? AND sl.id > ?
+           ORDER BY sl.id ASC
+           LIMIT ?`,
+        )
+        .bind(saleId, afterId, limit),
+    ),
     db
-      .prepare(
-        "SELECT sl.*, p.name AS product_name FROM sale_lines sl JOIN products p ON p.id = sl.product_id WHERE sl.sale_id = ?",
-      )
-      .bind(saleId)
-      .all<Record<string, unknown>>(),
-    db
-      .prepare("SELECT * FROM fiscal_profiles WHERE company_id = ?")
+      .prepare(`SELECT ${FISCAL_PROFILE_COLUMNS} FROM fiscal_profiles WHERE company_id = ?`)
       .bind(companyId)
       .first<Record<string, unknown>>(),
   ]);
@@ -1458,7 +1609,7 @@ async function issueInvoice(
     notes: String(saleRow.notes ?? ""),
     status: String(saleRow.status ?? "completed"),
   };
-  const saleLines: SaleLine[] = linesRes.results.map((line) => ({
+  const saleLines: SaleLine[] = linesResults.map((line) => ({
     id: Number(line.id),
     sale_id: Number(line.sale_id),
     product_id: Number(line.product_id),
@@ -1592,18 +1743,43 @@ async function cancelInvoice(db: D1Database, companyId: number, id: number): Pro
   return saved;
 }
 
-async function listInvoicePayments(
+async function listInvoicePaymentsPage(
   db: D1Database,
   companyId: number,
   invoiceId: number,
-): Promise<InvoicePayment[]> {
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<InvoicePayment>> {
+  const decoded = decodeCursor<{ paid_at?: unknown; id?: unknown }>(cursor);
+  const clauses = ["invoice_id = ?", "company_id = ?"];
+  const params: unknown[] = [invoiceId, companyId];
+  if (decoded && typeof decoded.paid_at === "string" && Number.isInteger(Number(decoded.id))) {
+    clauses.push("(paid_at < ? OR (paid_at = ? AND id < ?))");
+    params.push(decoded.paid_at, decoded.paid_at, Number(decoded.id));
+  }
+  params.push(limit + 1);
   const rows = await db
     .prepare(
-      "SELECT * FROM invoice_payments WHERE invoice_id = ? AND company_id = ? ORDER BY paid_at DESC, id DESC",
+      `SELECT id, invoice_id, company_id, amount_cents, paid_at, method, notes, created_by
+       FROM invoice_payments
+       WHERE ${clauses.join(" AND ")}
+       ORDER BY paid_at DESC, id DESC
+       LIMIT ?`,
     )
-    .bind(invoiceId, companyId)
+    .bind(...params)
     .all<Record<string, unknown>>();
-  return rows.results.map(formatInvoicePayment);
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({ paid_at: String(last.paid_at ?? ""), id: Number(last.id) })
+      : null;
+  return {
+    items: slice.map(formatInvoicePayment),
+    next_cursor: nextCursor,
+    has_more: hasMore,
+  };
 }
 
 async function addInvoicePayment(
@@ -1684,12 +1860,42 @@ async function addInvoicePayment(
   return formatInvoicePayment(paymentRow);
 }
 
-async function listBudgets(db: D1Database, companyId: number): Promise<Budget[]> {
+async function listBudgetsPage(
+  db: D1Database,
+  companyId: number,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<Budget>> {
+  const decoded = decodeCursor<{ operation_date?: unknown; id?: unknown }>(cursor);
+  const clauses = ["company_id = ?"];
+  const params: unknown[] = [companyId];
+  if (decoded && typeof decoded.operation_date === "string" && Number.isInteger(Number(decoded.id))) {
+    clauses.push("(operation_date < ? OR (operation_date = ? AND id < ?))");
+    params.push(decoded.operation_date, decoded.operation_date, Number(decoded.id));
+  }
+  params.push(limit + 1);
   const rows = await db
-    .prepare("SELECT * FROM budgets WHERE company_id = ? ORDER BY operation_date DESC, id DESC")
-    .bind(companyId)
+    .prepare(
+      `SELECT ${BUDGET_COLUMNS}
+       FROM budgets
+       WHERE ${clauses.join(" AND ")}
+       ORDER BY operation_date DESC, id DESC
+       LIMIT ?`,
+    )
+    .bind(...params)
     .all<Record<string, unknown>>();
-  return rows.results.map(formatBudget);
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeCursor({ operation_date: String(last.operation_date ?? ""), id: Number(last.id) })
+      : null;
+  return {
+    items: slice.map(formatBudget),
+    next_cursor: nextCursor,
+    has_more: hasMore,
+  };
 }
 
 async function getBudget(db: D1Database, companyId: number, id: number): Promise<Budget> {
@@ -2203,15 +2409,48 @@ async function deleteBudget(
   return { ok: true };
 }
 
+async function listVerifactuRecordsPage(
+  db: D1Database,
+  companyId: number,
+  cursor: string | null,
+  limit: number,
+): Promise<PaginatedResult<VerifactuRecord>> {
+  const decoded = decodeCursor<{ id?: unknown }>(cursor);
+  const clauses = ["company_id = ?"];
+  const params: unknown[] = [companyId];
+  if (decoded && Number.isInteger(Number(decoded.id))) {
+    clauses.push("id < ?");
+    params.push(Number(decoded.id));
+  }
+  params.push(limit + 1);
+  const rows = await db
+    .prepare(
+      `SELECT ${VERIFACTU_COLUMNS}
+       FROM verifactu_records
+       WHERE ${clauses.join(" AND ")}
+       ORDER BY id DESC
+       LIMIT ?`,
+    )
+    .bind(...params)
+    .all<Record<string, unknown>>();
+  const hasMore = rows.results.length > limit;
+  const slice = hasMore ? rows.results.slice(0, limit) : rows.results;
+  const last = slice[slice.length - 1];
+  const nextCursor = hasMore && last ? encodeCursor({ id: Number(last.id) }) : null;
+  return {
+    items: slice.map(formatVerifactuRecord),
+    next_cursor: nextCursor,
+    has_more: hasMore,
+  };
+}
+
 async function listVerifactuRecords(
   db: D1Database,
   companyId: number,
 ): Promise<VerifactuRecord[]> {
-  const rows = await db
-    .prepare("SELECT * FROM verifactu_records WHERE company_id = ? ORDER BY id DESC")
-    .bind(companyId)
-    .all<Record<string, unknown>>();
-  return rows.results.map(formatVerifactuRecord);
+  return collectAllKeysetPages((cursor, limit) =>
+    listVerifactuRecordsPage(db, companyId, cursor, limit),
+  );
 }
 
 async function vatSummary(
@@ -2228,19 +2467,6 @@ async function vatSummary(
     throw new HttpError("Rango de fechas no válido", 400);
   }
 
-  const linesRes = await db
-    .prepare(
-      `SELECT sl.id, sl.product_id, sl.qty, sl.returned_qty, sl.vat_rate,
-              sl.line_base_cents, sl.line_vat_cents, sl.line_total_cents,
-              s.sold_at
-       FROM sale_lines sl
-       JOIN sales s ON sl.sale_id = s.id
-       WHERE s.status IN ('completed', 'partially_returned')
-         AND s.company_id = ?`,
-    )
-    .bind(companyId)
-    .all<Record<string, unknown>>();
-
   const bucketsMap = new Map<VatRate, { base: number; vat: number; total: number }>(
     VAT_RATES.map((rate) => [rate, { base: 0, vat: 0, total: 0 }]),
   );
@@ -2248,30 +2474,54 @@ async function vatSummary(
   let totalBase = 0;
   let totalVat = 0;
   let totalSales = 0;
+  let afterId = 0;
 
-  for (const l of linesRes.results) {
-    const soldMs = Date.parse(toIso(l.sold_at));
-    if (!Number.isFinite(soldMs) || soldMs < fromMs || soldMs > toMs) {
-      continue;
+  while (true) {
+    const page = await db
+      .prepare(
+        `SELECT sl.id, sl.product_id, sl.qty, sl.returned_qty, sl.vat_rate,
+                sl.line_base_cents, sl.line_vat_cents, sl.line_total_cents,
+                s.sold_at
+         FROM sale_lines sl
+         JOIN sales s ON sl.sale_id = s.id
+         WHERE s.status IN ('completed', 'partially_returned')
+           AND s.company_id = ?
+           AND sl.id > ?
+         ORDER BY sl.id ASC
+         LIMIT ?`,
+      )
+      .bind(companyId, afterId, MAX_PAGE_LIMIT)
+      .all<Record<string, unknown>>();
+
+    for (const l of page.results) {
+      const soldMs = Date.parse(toIso(l.sold_at));
+      if (!Number.isFinite(soldMs) || soldMs < fromMs || soldMs > toMs) {
+        continue;
+      }
+      const net = remainingLineAmounts({
+        id: Number(l.id),
+        product_id: Number(l.product_id),
+        qty: Number(l.qty),
+        returned_qty: Number(l.returned_qty ?? 0),
+        line_total_cents: Number(l.line_total_cents),
+        line_base_cents: Number(l.line_base_cents),
+        line_vat_cents: Number(l.line_vat_cents),
+      });
+      const rawRate = Number(l.vat_rate);
+      const rate: VatRate = isVatRate(rawRate) ? rawRate : 21;
+      const bucket = bucketsMap.get(rate)!;
+      bucket.base += net.base_cents;
+      bucket.vat += net.vat_cents;
+      bucket.total += net.total_cents;
+      totalBase += net.base_cents;
+      totalVat += net.vat_cents;
+      totalSales += net.total_cents;
     }
-    const net = remainingLineAmounts({
-      id: Number(l.id),
-      product_id: Number(l.product_id),
-      qty: Number(l.qty),
-      returned_qty: Number(l.returned_qty ?? 0),
-      line_total_cents: Number(l.line_total_cents),
-      line_base_cents: Number(l.line_base_cents),
-      line_vat_cents: Number(l.line_vat_cents),
-    });
-    const rawRate = Number(l.vat_rate);
-    const rate: VatRate = isVatRate(rawRate) ? rawRate : 21;
-    const bucket = bucketsMap.get(rate)!;
-    bucket.base += net.base_cents;
-    bucket.vat += net.vat_cents;
-    bucket.total += net.total_cents;
-    totalBase += net.base_cents;
-    totalVat += net.vat_cents;
-    totalSales += net.total_cents;
+
+    if (page.results.length < MAX_PAGE_LIMIT) break;
+    const nextId = Number(page.results[page.results.length - 1]?.id ?? 0);
+    if (!Number.isFinite(nextId) || nextId <= afterId) break;
+    afterId = nextId;
   }
 
   const buckets: VatBucket[] = VAT_RATES.map((vat_rate) => {
@@ -2300,7 +2550,7 @@ async function listFiscalProfiles(db: D1Database, companyId: number): Promise<Fi
     .bind(companyId)
     .run();
   const rows = await db
-    .prepare("SELECT * FROM fiscal_profiles WHERE company_id = ?")
+    .prepare(`SELECT ${FISCAL_PROFILE_COLUMNS} FROM fiscal_profiles WHERE company_id = ? LIMIT 1`)
     .bind(companyId)
     .all<Record<string, unknown>>();
   return rows.results.map(formatFiscalProfile);
@@ -2456,28 +2706,50 @@ async function model303Draft(
     throw new HttpError("Rango de fechas no válido", 400);
   }
 
-  const [salesRes, linesRes, expenseRes, profileRow] = await Promise.all([
+  const [salesRows, linesRows, expenseRows, profileRow] = await Promise.all([
+    queryPagedById((afterId, limit) =>
+      db
+        .prepare(
+          `SELECT id, company_id, customer_id, number, sold_at, subtotal_cents,
+                  vat_cents, total_cents, refunded_cents, notes, status
+           FROM sales
+           WHERE company_id = ? AND id > ?
+           ORDER BY id ASC
+           LIMIT ?`,
+        )
+        .bind(companyId, afterId, limit),
+    ),
+    queryPagedById((afterId, limit) =>
+      db
+        .prepare(
+          `SELECT sl.id, sl.sale_id, sl.product_id, sl.qty, sl.returned_qty, sl.vat_rate,
+                  sl.line_base_cents, sl.line_vat_cents, sl.line_total_cents
+           FROM sale_lines sl
+           JOIN sales s ON s.id = sl.sale_id
+           WHERE s.company_id = ? AND sl.id > ?
+           ORDER BY sl.id ASC
+           LIMIT ?`,
+        )
+        .bind(companyId, afterId, limit),
+    ),
+    queryPagedById((afterId, limit) =>
+      db
+        .prepare(
+          `SELECT ${EXPENSE_DOC_LITE_COLUMNS}
+           FROM expense_documents
+           WHERE company_id = ? AND id > ?
+           ORDER BY id ASC
+           LIMIT ?`,
+        )
+        .bind(companyId, afterId, limit),
+    ),
     db
-      .prepare("SELECT * FROM sales WHERE company_id = ?")
-      .bind(companyId)
-      .all<Record<string, unknown>>(),
-    db
-      .prepare(
-        "SELECT sl.* FROM sale_lines sl JOIN sales s ON s.id = sl.sale_id WHERE s.company_id = ?",
-      )
-      .bind(companyId)
-      .all<Record<string, unknown>>(),
-    db
-      .prepare("SELECT * FROM expense_documents WHERE company_id = ?")
-      .bind(companyId)
-      .all<Record<string, unknown>>(),
-    db
-      .prepare("SELECT * FROM fiscal_profiles WHERE company_id = ?")
+      .prepare(`SELECT ${FISCAL_PROFILE_COLUMNS} FROM fiscal_profiles WHERE company_id = ?`)
       .bind(companyId)
       .first<Record<string, unknown>>(),
   ]);
 
-  const sales: Sale[] = salesRes.results.map((row) => ({
+  const sales: Sale[] = salesRows.map((row) => ({
     id: Number(row.id),
     company_id: companyId,
     customer_id: row.customer_id == null ? null : Number(row.customer_id),
@@ -2491,7 +2763,7 @@ async function model303Draft(
     status: String(row.status ?? "completed"),
   }));
 
-  const saleLines: SaleLine[] = linesRes.results.map((row) => {
+  const saleLines: SaleLine[] = linesRows.map((row) => {
     const rawRate = Number(row.vat_rate ?? 21);
     return {
       id: Number(row.id),
@@ -2499,7 +2771,7 @@ async function model303Draft(
       product_id: Number(row.product_id),
       qty: Number(row.qty),
       returned_qty: Number(row.returned_qty ?? 0),
-      unit_price_cents: Number(row.unit_price_cents),
+      unit_price_cents: Number(row.unit_price_cents ?? 0),
       vat_rate: (isVatRate(rawRate) ? rawRate : 21) as VatRate,
       line_base_cents: Number(row.line_base_cents),
       line_vat_cents: Number(row.line_vat_cents),
@@ -2507,7 +2779,7 @@ async function model303Draft(
     };
   });
 
-  const expenses = expenseRes.results.map(formatExpenseDocument);
+  const expenses = expenseRows.map(formatExpenseDocument);
   const profile = profileRow ? formatFiscalProfile(profileRow) : null;
 
   return buildModel303Draft({
@@ -2536,8 +2808,15 @@ export async function handleFinanceRpc(ctx: RpcContext): Promise<unknown> {
   const args = ctx.args ?? {};
 
   switch (ctx.cmd) {
-    case "list_expense_documents":
-      return listExpenseDocuments(db, companyId);
+    case "list_expense_documents": {
+      const pageArgs = parsePaginationArgs(args);
+      if (pageArgs.paginated) {
+        return listExpenseDocumentsPage(db, companyId, pageArgs.cursor, pageArgs.limit);
+      }
+      return collectAllKeysetPages((cursor, limit) =>
+        listExpenseDocumentsPage(db, companyId, cursor, limit),
+      );
+    }
     case "upsert_expense_document":
       return upsertExpenseDocumentRecord(
         db,
@@ -2546,11 +2825,25 @@ export async function handleFinanceRpc(ctx: RpcContext): Promise<unknown> {
         (args.input as Record<string, unknown> | undefined) ?? {},
       );
     case "reanalyze_expense_document":
-      return reanalyzeExpenseDocument(ctx.env, companyId, session.user.id, Number(args.id));
+      return reanalyzeExpenseDocument(
+        ctx.env,
+        companyId,
+        session.user.id,
+        Number(args.id),
+        ctx.request.signal,
+      );
     case "approve_expense_document":
       return approveExpenseDocument(db, companyId, Number(args.id));
-    case "list_expense_payments":
-      return listExpensePayments(db, companyId, Number(args.expense_id));
+    case "list_expense_payments": {
+      const expenseId = Number(args.expense_id);
+      const pageArgs = parsePaginationArgs(args);
+      if (pageArgs.paginated) {
+        return listExpensePaymentsPage(db, companyId, expenseId, pageArgs.cursor, pageArgs.limit);
+      }
+      return collectAllKeysetPages((cursor, limit) =>
+        listExpensePaymentsPage(db, companyId, expenseId, cursor, limit),
+      );
+    }
     case "add_expense_payment":
       return addExpensePayment(
         db,
@@ -2558,8 +2851,13 @@ export async function handleFinanceRpc(ctx: RpcContext): Promise<unknown> {
         session.user.id,
         (args.input as ExpensePaymentInput | undefined) ?? ({} as ExpensePaymentInput),
       );
-    case "list_invoices":
-      return listInvoices(db, companyId);
+    case "list_invoices": {
+      const pageArgs = parsePaginationArgs(args);
+      if (pageArgs.paginated) {
+        return listInvoicesPage(db, companyId, pageArgs.cursor, pageArgs.limit);
+      }
+      return collectAllKeysetPages((cursor, limit) => listInvoicesPage(db, companyId, cursor, limit));
+    }
     case "issue_invoice":
       return issueInvoice(
         db,
@@ -2569,8 +2867,16 @@ export async function handleFinanceRpc(ctx: RpcContext): Promise<unknown> {
       );
     case "cancel_invoice":
       return cancelInvoice(db, companyId, Number(args.id));
-    case "list_invoice_payments":
-      return listInvoicePayments(db, companyId, Number(args.invoice_id));
+    case "list_invoice_payments": {
+      const invoiceId = Number(args.invoice_id);
+      const pageArgs = parsePaginationArgs(args);
+      if (pageArgs.paginated) {
+        return listInvoicePaymentsPage(db, companyId, invoiceId, pageArgs.cursor, pageArgs.limit);
+      }
+      return collectAllKeysetPages((cursor, limit) =>
+        listInvoicePaymentsPage(db, companyId, invoiceId, cursor, limit),
+      );
+    }
     case "add_invoice_payment":
       return addInvoicePayment(
         db,
@@ -2578,8 +2884,13 @@ export async function handleFinanceRpc(ctx: RpcContext): Promise<unknown> {
         session.user.id,
         (args.input as InvoicePaymentInput | undefined) ?? ({} as InvoicePaymentInput),
       );
-    case "list_budgets":
-      return listBudgets(db, companyId);
+    case "list_budgets": {
+      const pageArgs = parsePaginationArgs(args);
+      if (pageArgs.paginated) {
+        return listBudgetsPage(db, companyId, pageArgs.cursor, pageArgs.limit);
+      }
+      return collectAllKeysetPages((cursor, limit) => listBudgetsPage(db, companyId, cursor, limit));
+    }
     case "get_budget":
       return getBudget(db, companyId, Number(args.id));
     case "upsert_budget":
@@ -2602,8 +2913,13 @@ export async function handleFinanceRpc(ctx: RpcContext): Promise<unknown> {
       return reopenInvoicedBudget(db, companyId, Number(args.id));
     case "delete_budget":
       return deleteBudget(db, companyId, Number(args.id));
-    case "list_verifactu_records":
+    case "list_verifactu_records": {
+      const pageArgs = parsePaginationArgs(args);
+      if (pageArgs.paginated) {
+        return listVerifactuRecordsPage(db, companyId, pageArgs.cursor, pageArgs.limit);
+      }
       return listVerifactuRecords(db, companyId);
+    }
     case "verify_verifactu_chain":
       return verifyVerifactuRecordsChain(await listVerifactuRecords(db, companyId));
     case "vat_summary":

@@ -30,6 +30,7 @@
     "dev": "vite dev",
     "build": "vite build",
     "build:cloudflare": "CLOUDFLARE_BUILD=1 vite build",
+    "cf:types": "wrangler types workers/cloudflare/worker-configuration.d.ts -c workers/cloudflare/wrangler.jsonc",
     "cf:dev": "wrangler dev --config workers/cloudflare/wrangler.jsonc",
     "cf:deploy": "npm run build:cloudflare && wrangler deploy --config workers/cloudflare/wrangler.jsonc",
     "preview": "vite preview",

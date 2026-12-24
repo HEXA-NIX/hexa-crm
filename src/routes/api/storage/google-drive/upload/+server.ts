@@ -6,7 +6,7 @@ export const POST: RequestHandler = async ({ request, cookies }) => {
   const raw = cookies.get(GOOGLE_DRIVE_COOKIE);
   if (!raw) return json({ error: "Conecta Google Drive antes de subir archivos" }, { status: 401 });
   try {
-    const input = await request.json();
+    const input = (await request.json()) as Record<string, unknown>;
     const credential = await currentGoogleAccessToken(decodeGoogleCredential(raw));
     cookies.set(GOOGLE_DRIVE_COOKIE, encodeGoogleCredential(credential), googleCookieOptions);
     const result = await uploadToGoogleDrive({ folder_id: String(input.folder_id ?? "") }, credential.access_token, {
