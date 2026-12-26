@@ -58,7 +58,7 @@
     "@tauri-apps/plugin-opener": "^2",
     "html2pdf.js": "^0.14.0",
     "marked": "^18.4.2",
-    "postgres": "^3.4.4",
+    "postgres": "^4.3.0",
     "qrcode": "^1.5.4"
   },
   "devDependencies": {
