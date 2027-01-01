@@ -36,7 +36,12 @@
   import { planReorderSuggestions } from "$lib/inventory/reorder";
   import SortableHeader from "$lib/components/SortableHeader.svelte";
   import { sortedCopy, type SortDirection } from "$lib/list-sort";
-  import { loadInventorySnapshot, type InventorySectionKey } from "$lib/inventory/load-state";
+  import {
+    computeInventorySummary,
+    loadInventorySnapshot,
+    type InventorySectionKey,
+  } from "$lib/inventory/load-state";
+  import InventorySummarySection from "$lib/components/InventorySummarySection.svelte";
 
   type TabType = "resumen" | "products" | "movements" | "locations" | "suppliers";
   let activeTab = $state<TabType>("resumen");
@@ -318,11 +323,9 @@
   const reorderSuggestions = $derived(planReorderSuggestions(products, sold14d, HORIZON_DAYS));
 
   // Resumen derived metrics
-  const activeProducts = $derived(products.filter((p) => p.active));
-  const outOfStockProducts = $derived(products.filter((p) => p.active && p.stock <= 0));
-  const lowStockProducts = $derived(products.filter((p) => p.active && p.stock > 0 && p.stock <= p.min_stock));
-  const totalStockUnits = $derived(products.reduce((sum, p) => sum + (p.stock || 0), 0));
-  const totalValuationCents = $derived(products.reduce((sum, p) => sum + (p.stock || 0) * (p.cost_cents || 0), 0));
+  const inventorySummary = $derived(
+    computeInventorySummary(products, Boolean(sectionErrors.products))
+  );
 
   // Reversed movements mapping
   const reversedMovementSet = $derived(
@@ -859,151 +862,16 @@
 
     <!-- TAB 1: RESUMEN OPERATIVO -->
     {#if activeTab === "resumen"}
-      <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4 mb-6">
-        <KpiCard
-          label="Catálogo Total"
-          value={String(products.length)}
-          hint={`${products.filter((p) => p.active).length} productos activos`}
-          icon="📦"
-          accent="cyan"
-        />
-        <KpiCard
-          label="Unidades en Stock"
-          value={String(totalStockUnits)}
-          hint="Sumatorio de existencias"
-          icon="📊"
-          accent="emerald"
-        />
-        <KpiCard
-          label="Stock Bajo / Crítico"
-          value={String(lowStockProducts.length + outOfStockProducts.length)}
-          hint={`${outOfStockProducts.length} agotados · ${lowStockProducts.length} en mínimo`}
-          icon="⚠️"
-          accent={outOfStockProducts.length > 0 ? "rose" : lowStockProducts.length > 0 ? "amber" : "emerald"}
-        />
-        <KpiCard
-          label="Valoración Inventario"
-          value={formatEUR(totalValuationCents)}
-          hint="Valor total a coste"
-          icon="💎"
-          accent="violet"
-        />
-      </div>
-
-      <!-- Quick Action Buttons Bar -->
-      <div class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--color-border-soft)] bg-white/[0.02] p-4">
-        <div>
-          <h3 class="font-semibold text-[var(--color-text)]">Acciones Rápidas</h3>
-          <p class="text-xs text-[var(--color-muted-dim)]">Registra entradas, salidas o crea nuevos productos de forma inmediata.</p>
-        </div>
-        <div class="flex flex-wrap gap-2">
-          <Button variant="secondary" onclick={() => (activeTab = "movements")}>Ver auditoría de movimientos</Button>
-          <Button variant="secondary" onclick={() => openMovementModal()}>+ Movimiento / Ajuste</Button>
-          <Button onclick={openCreate}>+ Nuevo producto</Button>
-        </div>
-      </div>
-
-      <!-- Out of Stock & Low Stock Exception Lists -->
-      <div class="grid gap-6 lg:grid-cols-2 mb-6">
-        <!-- Out of Stock -->
-        <Card lift={false} class="p-0 overflow-hidden">
-          <div class="flex items-center justify-between border-b border-[var(--color-border-soft)] p-4">
-            <div class="flex items-center gap-2">
-              <Badge tone="danger">Agotado</Badge>
-              <h3 class="font-semibold text-[var(--color-text)]">Productos sin Stock ({outOfStockProducts.length})</h3>
-            </div>
-            {#if outOfStockProducts.length > 0}
-              <span class="text-xs text-rose-300 font-medium">Urgente reponer</span>
-            {/if}
-          </div>
-          {#if outOfStockProducts.length === 0}
-            <div class="p-6 text-center text-sm text-[var(--color-muted-dim)]">
-              ✨ No hay productos sin existencias en este momento.
-            </div>
-          {:else}
-            <div class="overflow-x-auto">
-              <table class="w-full text-left text-sm">
-                <thead class="border-b border-[var(--color-border-soft)] text-[11px] uppercase text-[var(--color-muted-dim)]">
-                  <tr>
-                    <th class="px-4 py-2">Producto</th>
-                    <th class="px-4 py-2">Categoría</th>
-                    <th class="px-4 py-2 text-right">Acción</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {#each outOfStockProducts.slice(0, 8) as p (p.id)}
-                    <tr class="border-b border-[var(--color-border-soft)] hover:bg-[var(--color-purple-mist)]">
-                      <td class="px-4 py-2.5">
-                        <p class="font-medium text-[var(--color-text)]">{p.name}</p>
-                        <p class="text-xs text-[var(--color-muted-dim)]">{p.sku}</p>
-                      </td>
-                      <td class="px-4 py-2.5 text-xs text-[var(--color-muted)]">{p.category || "—"}</td>
-                      <td class="px-4 py-2.5 text-right">
-                        <Button variant="secondary" class="!px-2 !py-1 text-xs" onclick={() => openMovementModal(p)}>
-                          + Entrada
-                        </Button>
-                      </td>
-                    </tr>
-                  {/each}
-                </tbody>
-              </table>
-            </div>
-          {/if}
-        </Card>
-
-        <!-- Low Stock -->
-        <Card lift={false} class="p-0 overflow-hidden">
-          <div class="flex items-center justify-between border-b border-[var(--color-border-soft)] p-4">
-            <div class="flex items-center gap-2">
-              <Badge tone="warn">Bajo Mínimo</Badge>
-              <h3 class="font-semibold text-[var(--color-text)]">Stock Bajo Mínimo ({lowStockProducts.length})</h3>
-            </div>
-            {#if lowStockProducts.length > 0}
-              <Button variant="ghost" class="!py-0.5 text-xs" onclick={() => { activeTab = "products"; showReorder = true; }}>
-                Ver reposición ➔
-              </Button>
-            {/if}
-          </div>
-          {#if lowStockProducts.length === 0}
-            <div class="p-6 text-center text-sm text-[var(--color-muted-dim)]">
-              👍 Todos los productos tienen existencias suficientes.
-            </div>
-          {:else}
-            <div class="overflow-x-auto">
-              <table class="w-full text-left text-sm">
-                <thead class="border-b border-[var(--color-border-soft)] text-[11px] uppercase text-[var(--color-muted-dim)]">
-                  <tr>
-                    <th class="px-4 py-2">Producto</th>
-                    <th class="px-4 py-2">Stock / Mín</th>
-                    <th class="px-4 py-2">Cobertura</th>
-                    <th class="px-4 py-2 text-right">Acción</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {#each lowStockProducts.slice(0, 8) as p (p.id)}
-                    {const cover = $derived(coverFor(p))}
-                    <tr class="border-b border-[var(--color-border-soft)] hover:bg-[var(--color-purple-mist)]">
-                      <td class="px-4 py-2.5">
-                        <p class="font-medium text-[var(--color-text)]">{p.name}</p>
-                        <p class="text-xs text-[var(--color-muted-dim)]">{p.sku}</p>
-                      </td>
-                      <td class="px-4 py-2.5 tabular text-xs">
-                        <span class="text-amber-300 font-semibold">{p.stock}</span> <span class="text-[var(--color-muted-dim)]">/ {p.min_stock}</span>
-                      </td>
-                      <td class="px-4 py-2.5 text-xs tabular text-[var(--color-muted)]">{cover.display}</td>
-                      <td class="px-4 py-2.5 text-right">
-                        <Button variant="secondary" class="!px-2 !py-1 text-xs" onclick={() => openMovementModal(p)}>
-                          + Ajustar
-                        </Button>
-                      </td>
-                    </tr>
-                  {/each}
-                </tbody>
-              </table>
-            </div>
-          {/if}
-        </Card>
-      </div>
+      <InventorySummarySection
+        summary={inventorySummary}
+        productsError={sectionErrors.products ?? null}
+        {coverFor}
+        onViewMovements={() => (activeTab = "movements")}
+        onOpenMovement={openMovementModal}
+        onCreateProduct={openCreate}
+        onViewReorder={() => { activeTab = "products"; showReorder = true; }}
+        onRetry={load}
+      />
 
       <!-- Recent Movements Audit Widget -->
       <Card lift={false} class="p-0 overflow-hidden">
