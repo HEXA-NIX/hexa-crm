@@ -110,3 +110,55 @@ export async function loadInventorySnapshot(loaders: InventoryLoaders): Promise<
     loadError,
   };
 }
+
+export type InventorySummary = {
+  unavailable: boolean;
+  totalCatalog: number;
+  activeCount: number;
+  totalStockUnits: number;
+  outOfStockProducts: Product[];
+  lowStockProducts: Product[];
+  exceptionsCount: number;
+  totalValuationCents: number;
+};
+
+/**
+ * Computes Resumen Operativo metrics and exception lists while explicitly
+ * flagging when the products query failed so the UI never displays zeros
+ * or "all clear" messages for unavailable data.
+ */
+export function computeInventorySummary(
+  products: Product[],
+  productsUnavailable: boolean,
+): InventorySummary {
+  if (productsUnavailable) {
+    return {
+      unavailable: true,
+      totalCatalog: 0,
+      activeCount: 0,
+      totalStockUnits: 0,
+      outOfStockProducts: [],
+      lowStockProducts: [],
+      exceptionsCount: 0,
+      totalValuationCents: 0,
+    };
+  }
+  const activeProducts = products.filter((p) => p.active);
+  const outOfStockProducts = activeProducts.filter((p) => p.stock <= 0);
+  const lowStockProducts = activeProducts.filter((p) => p.stock > 0 && p.stock <= p.min_stock);
+  const totalStockUnits = products.reduce((sum, p) => sum + (p.stock || 0), 0);
+  const totalValuationCents = products.reduce(
+    (sum, p) => sum + (p.stock || 0) * (p.cost_cents || 0),
+    0,
+  );
+  return {
+    unavailable: false,
+    totalCatalog: products.length,
+    activeCount: activeProducts.length,
+    totalStockUnits,
+    outOfStockProducts,
+    lowStockProducts,
+    exceptionsCount: lowStockProducts.length + outOfStockProducts.length,
+    totalValuationCents,
+  };
+}
