@@ -1,4 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
+
+export class RpcHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "RpcHttpError";
+    this.status = status;
+  }
+}
 import type {
   AiChatResult,
   AiHealth,
@@ -328,7 +338,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
     if (!response.ok) {
       const errData = (await response.json().catch(() => ({}))) as { error?: string };
       const errMsg = errData.error || `HTTP error! status: ${response.status}`;
-      throw new Error(errMsg);
+      throw new RpcHttpError(errMsg, response.status);
     }
 
     return (await response.json()) as T;

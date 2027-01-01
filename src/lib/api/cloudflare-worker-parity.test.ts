@@ -1695,4 +1695,190 @@ describe("Cloudflare Worker v0.5.0 full RPC & HTTP parity", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("executes invoice and expense payments atomically with rollback, concurrency guard, and idempotency (#131)", async () => {
+    const db = new SqliteD1Database(7);
+    let failPattern: RegExp | null = null;
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = (query: string) => {
+      const prepared = origPrepare(query);
+      const normalized = query.replace(/\s+/g, " ").trim();
+      const wrap = (stmt: D1PreparedStatement): D1PreparedStatement => ({
+        bind: (...vals: unknown[]) => wrap(stmt.bind(...vals)),
+        first: async <T = Row>(colName?: string) => {
+          if (failPattern?.test(normalized)) throw new Error("Injected D1 failure");
+          return stmt.first<T>(colName);
+        },
+        all: async <T = Row>() => {
+          if (failPattern?.test(normalized)) throw new Error("Injected D1 failure");
+          return stmt.all<T>();
+        },
+        run: async <T = Row>() => {
+          if (failPattern?.test(normalized)) throw new Error("Injected D1 failure");
+          return stmt.run<T>();
+        },
+        raw: async <T = unknown[]>(opts?: { columnNames?: boolean }) => {
+          if (failPattern?.test(normalized)) throw new Error("Injected D1 failure");
+          return stmt.raw<T>(opts);
+        },
+      });
+      return wrap(prepared);
+    };
+
+    const env = makeEnv(db);
+    const token = await loginAs(env, "admin", "1234");
+
+    const customer = await rpcJson<{ id: number }>(
+      env,
+      "upsert_customer",
+      { input: { name: "Atómica SL", nif: "B11111111", email: "atomica@test.es" } },
+      token,
+    );
+    const invoice = await rpcJson<{ id: number; total_cents: number }>(
+      env,
+      "issue_invoice",
+      {
+        input: {
+          customer_id: customer.id,
+          lines: [{ description: "Servicio", quantity: 1, unit_price_cents: 10000, vat_rate: 0 }],
+        },
+      },
+      token,
+    );
+    expect(invoice.total_cents).toBe(10000);
+
+    // 1. Induced failure on invoice_payments INSERT and cash_movements INSERT must roll back UPDATE invoices
+    for (const pattern of [/INSERT INTO invoice_payments/, /INSERT INTO cash_movements/]) {
+      failPattern = pattern;
+      const failRes = await rpcCall(
+        env,
+        "add_invoice_payment",
+        { input: { invoice_id: invoice.id, amount_cents: 3000, method: "bank_transfer", idempotency_key: "k-fail-1" } },
+        token,
+      );
+      expect(failRes.status).toBe(500);
+      failPattern = null;
+
+      const invRow = db.sqlite
+        .prepare("SELECT paid_cents, payment_status FROM invoices WHERE id = ?")
+        .get(invoice.id) as { paid_cents: number; payment_status: string };
+      expect(invRow.paid_cents).toBe(0);
+      expect(invRow.payment_status).toBe("pending");
+      expect(
+        (db.sqlite.prepare("SELECT COUNT(*) AS c FROM invoice_payments WHERE invoice_id = ?").get(invoice.id) as { c: number }).c,
+      ).toBe(0);
+      expect(
+        (db.sqlite.prepare("SELECT COUNT(*) AS c FROM cash_movements WHERE category = 'cobro_factura'").get() as { c: number }).c,
+      ).toBe(0);
+    }
+
+    // 2. Post-commit reread failure: commits once, same idempotency_key returns exact same ID without duplicating
+    failPattern = /SELECT \* FROM invoice_payments WHERE id = \?/;
+    const lostResp = await rpcCall(
+      env,
+      "add_invoice_payment",
+      { input: { invoice_id: invoice.id, amount_cents: 3000, method: "bank_transfer", idempotency_key: "k-partial-1" } },
+      token,
+    );
+    expect(lostResp.status).toBe(500);
+    failPattern = null;
+
+    const replayAfterLoss = await rpcJson<{ id: number; amount_cents: number }>(
+      env,
+      "add_invoice_payment",
+      { input: { invoice_id: invoice.id, amount_cents: 3000, method: "bank_transfer", idempotency_key: "k-partial-1" } },
+      token,
+    );
+    expect(replayAfterLoss.amount_cents).toBe(3000);
+    expect(
+      (db.sqlite.prepare("SELECT COUNT(*) AS c FROM invoice_payments WHERE invoice_id = ?").get(invoice.id) as { c: number }).c,
+    ).toBe(1);
+    expect(
+      (db.sqlite.prepare("SELECT COUNT(*) AS c FROM cash_movements WHERE category = 'cobro_factura'").get() as { c: number }).c,
+    ).toBe(1);
+
+    // 3. New key with same amount records a distinct second payment
+    const secondPayment = await rpcJson<{ id: number; amount_cents: number }>(
+      env,
+      "add_invoice_payment",
+      { input: { invoice_id: invoice.id, amount_cents: 3000, method: "bank_transfer", idempotency_key: "k-partial-2" } },
+      token,
+    );
+    expect(secondPayment.id).not.toBe(replayAfterLoss.id);
+    expect(
+      (db.sqlite.prepare("SELECT paid_cents FROM invoices WHERE id = ?").get(invoice.id) as { paid_cents: number }).paid_cents,
+    ).toBe(6000);
+
+    // 4. Two concurrent full-balance attempts (4000 remaining): exactly 1 succeeds and 1 gets 409 with 0 extra rows
+    const [concA, concB] = await Promise.all([
+      rpcCall(env, "add_invoice_payment", { input: { invoice_id: invoice.id, amount_cents: 4000, method: "card" } }, token),
+      rpcCall(env, "add_invoice_payment", { input: { invoice_id: invoice.id, amount_cents: 4000, method: "card" } }, token),
+    ]);
+    const concStatuses = [concA.status, concB.status].sort((a, b) => a - b);
+    expect(concStatuses).toEqual([200, 409]);
+    const finalInv = db.sqlite
+      .prepare("SELECT paid_cents, payment_status FROM invoices WHERE id = ?")
+      .get(invoice.id) as { paid_cents: number; payment_status: string };
+    expect(finalInv).toEqual({ paid_cents: 10000, payment_status: "paid" });
+    expect(
+      (db.sqlite.prepare("SELECT COUNT(*) AS c FROM invoice_payments WHERE invoice_id = ?").get(invoice.id) as { c: number }).c,
+    ).toBe(3);
+    expect(
+      (db.sqlite.prepare("SELECT COUNT(*) AS c FROM cash_movements WHERE category = 'cobro_factura'").get() as { c: number }).c,
+    ).toBe(3);
+
+    // 5. Parity for supplier expense_documents (12,10 EUR = 1210 cents)
+    const exp = await rpcJson<{ id: number }>(
+      env,
+      "upsert_expense_document",
+      {
+        input: {
+          title: "Factura recibida atómica",
+          supplier_name: "Proveedor SL",
+          issued_at: "2027-01-01",
+          base_cents: 1000,
+          vat_rate: 21,
+          vat_cents: 210,
+          total_cents: 1210,
+        },
+      },
+      token,
+    );
+    await rpcJson(env, "approve_expense_document", { id: exp.id }, token);
+
+    for (const pattern of [/INSERT INTO expense_payments/, /INSERT INTO cash_movements/]) {
+      failPattern = pattern;
+      const failExp = await rpcCall(
+        env,
+        "add_expense_payment",
+        { input: { expense_id: exp.id, amount_cents: 1210, method: "bank_transfer" } },
+        token,
+      );
+      expect(failExp.status).toBe(500);
+      failPattern = null;
+
+      const expRow = db.sqlite
+        .prepare("SELECT paid_cents, payment_status, status FROM expense_documents WHERE id = ?")
+        .get(exp.id) as { paid_cents: number; payment_status: string; status: string };
+      expect(expRow).toEqual({ paid_cents: 0, payment_status: "pending", status: "approved" });
+      expect(
+        (db.sqlite.prepare("SELECT COUNT(*) AS c FROM expense_payments WHERE expense_id = ?").get(exp.id) as { c: number }).c,
+      ).toBe(0);
+      expect(
+        (db.sqlite.prepare("SELECT COUNT(*) AS c FROM cash_movements WHERE category = 'pago_factura_recibida'").get() as { c: number }).c,
+      ).toBe(0);
+    }
+
+    const [expConcA, expConcB] = await Promise.all([
+      rpcCall(env, "add_expense_payment", { input: { expense_id: exp.id, amount_cents: 1210, method: "bank_transfer" } }, token),
+      rpcCall(env, "add_expense_payment", { input: { expense_id: exp.id, amount_cents: 1210, method: "bank_transfer" } }, token),
+    ]);
+    expect([expConcA.status, expConcB.status].sort((a, b) => a - b)).toEqual([200, 409]);
+    expect(
+      (db.sqlite.prepare("SELECT COUNT(*) AS c FROM expense_payments WHERE expense_id = ?").get(exp.id) as { c: number }).c,
+    ).toBe(1);
+    expect(
+      (db.sqlite.prepare("SELECT COUNT(*) AS c FROM cash_movements WHERE category = 'pago_factura_recibida'").get() as { c: number }).c,
+    ).toBe(1);
+  });
 });

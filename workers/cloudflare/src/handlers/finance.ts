@@ -72,6 +72,7 @@ import {
   requireActiveCompany,
   requireAdmin,
   requireAuth,
+  sha256Hex,
   toIso,
 } from "../db";
 import type {
@@ -1110,6 +1111,42 @@ async function listExpensePaymentsPage(
   };
 }
 
+function normalizePaymentIdempotencyKey(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 200) {
+    throw new HttpError("La clave de idempotencia supera el límite permitido", 400);
+  }
+  return trimmed;
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /UNIQUE constraint failed|SQLITE_CONSTRAINT_UNIQUE|SQLITE_CONSTRAINT_PRIMARYKEY/i.test(msg);
+}
+
+async function findIdempotentPayment<T>(
+  db: D1Database,
+  companyId: number,
+  operation: "invoice.payment" | "expense.payment",
+  idempotencyKey: string,
+  payloadHash: string,
+  formatRow: (row: Record<string, unknown>) => T,
+): Promise<T | null> {
+  const prior = await db
+    .prepare(
+      "SELECT payload_hash, response_json FROM idempotency_keys WHERE company_id = ? AND operation = ? AND key = ?",
+    )
+    .bind(companyId, operation, idempotencyKey)
+    .first<{ payload_hash: string; response_json: string }>();
+  if (!prior) return null;
+  if (prior.payload_hash !== payloadHash) {
+    throw new HttpError("La clave de idempotencia ya se usó con otros datos de operación", 409);
+  }
+  return formatRow(JSON.parse(prior.response_json) as Record<string, unknown>);
+}
+
 async function addExpensePayment(
   db: D1Database,
   companyId: number,
@@ -1124,6 +1161,30 @@ async function addExpensePayment(
   const paidAt = input?.paid_at ? String(input.paid_at) : new Date().toISOString();
   const method = normalizePaymentMethod(input?.method);
   const notes = String(input?.notes ?? "");
+  const idempotencyKey = normalizePaymentIdempotencyKey(input?.idempotency_key);
+  const payloadHash = idempotencyKey
+    ? await sha256Hex(
+        JSON.stringify({
+          expense_id: expenseId,
+          amount_cents: amount,
+          method,
+          notes,
+          paid_at: input?.paid_at ?? null,
+        }),
+      )
+    : null;
+
+  if (idempotencyKey && payloadHash) {
+    const prior = await findIdempotentPayment(
+      db,
+      companyId,
+      "expense.payment",
+      idempotencyKey,
+      payloadHash,
+      formatExpensePayment,
+    );
+    if (prior) return prior;
+  }
 
   const expenseRow = await db
     .prepare("SELECT * FROM expense_documents WHERE id = ? AND company_id = ?")
@@ -1145,34 +1206,90 @@ async function addExpensePayment(
   const paymentStatus = paidCents >= expense.total_cents ? "paid" : "partial";
   const nextStatus = paidCents >= expense.total_cents ? "paid" : expense.status;
 
-  const updateRes = await db
-    .prepare(
-      `UPDATE expense_documents
-       SET paid_cents = ?, payment_status = ?, status = ?, updated_at = CURRENT_TIMESTAMP
-       WHERE id = ? AND company_id = ? AND paid_cents = ? AND status <> 'rejected'`,
-    )
-    .bind(paidCents, paymentStatus, nextStatus, expense.id, companyId, prevPaid)
-    .run();
-  if (Number(updateRes.meta.changes ?? 0) !== 1) {
-    throw new HttpError("El saldo pagado del gasto cambió concurrentemente", 409);
-  }
-
-  const batchRes = await db.batch([
+  const statements: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `UPDATE expense_documents
+         SET paid_cents = ?, payment_status = ?, status = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ? AND company_id = ? AND paid_cents = ? AND status <> 'rejected' AND paid_cents + ? <= total_cents`,
+      )
+      .bind(paidCents, paymentStatus, nextStatus, expense.id, companyId, prevPaid, amount),
     db
       .prepare(
         `INSERT INTO expense_payments (expense_id, company_id, amount_cents, paid_at, method, notes, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         SELECT ?, ?, ?, ?, ?, ?, ?
+         WHERE changes() = 1`,
       )
       .bind(expense.id, companyId, amount, paidAt, method, notes, userId),
+  ];
+
+  if (idempotencyKey && payloadHash) {
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO idempotency_keys (company_id, operation, key, payload_hash, response_json)
+           SELECT company_id, 'expense.payment', ?, ?,
+             json_object(
+               'id', id,
+               'expense_id', expense_id,
+               'company_id', company_id,
+               'amount_cents', amount_cents,
+               'paid_at', paid_at,
+               'method', method,
+               'notes', notes,
+               'created_by', created_by
+             )
+           FROM expense_payments
+           WHERE id = last_insert_rowid() AND company_id = ? AND changes() = 1`,
+        )
+        .bind(idempotencyKey, payloadHash, companyId),
+    );
+  }
+
+  statements.push(
     db
       .prepare(
         `INSERT INTO cash_movements (company_id, project_id, kind, amount_cents, category, description, occurred_at)
-         VALUES (?, ?, 'expense', ?, 'pago_factura_recibida', ?, ?)`,
+         SELECT ?, ?, 'expense', ?, 'pago_factura_recibida', ?, ?
+         WHERE changes() = 1`,
       )
       .bind(companyId, expense.project_id, amount, `Pago ${expense.title}`, paidAt),
-  ]);
+  );
 
-  const paymentId = Number(batchRes[0]?.meta?.last_row_id ?? 0);
+  let batchRes;
+  try {
+    batchRes = await db.batch(statements);
+  } catch (err) {
+    if (idempotencyKey && payloadHash && isUniqueConstraintError(err)) {
+      const prior = await findIdempotentPayment(
+        db,
+        companyId,
+        "expense.payment",
+        idempotencyKey,
+        payloadHash,
+        formatExpensePayment,
+      );
+      if (prior) return prior;
+    }
+    throw err;
+  }
+
+  if (Number(batchRes[0]?.meta?.changes ?? 0) !== 1) {
+    if (idempotencyKey && payloadHash) {
+      const prior = await findIdempotentPayment(
+        db,
+        companyId,
+        "expense.payment",
+        idempotencyKey,
+        payloadHash,
+        formatExpensePayment,
+      );
+      if (prior) return prior;
+    }
+    throw new HttpError("El saldo pagado del gasto cambió concurrentemente", 409);
+  }
+
+  const paymentId = Number(batchRes[1]?.meta?.last_row_id ?? 0);
   const paymentRow = await db
     .prepare("SELECT * FROM expense_payments WHERE id = ? AND company_id = ?")
     .bind(paymentId, companyId)
@@ -1796,6 +1913,30 @@ async function addInvoicePayment(
   const paidAt = input?.paid_at ? String(input.paid_at) : new Date().toISOString();
   const method = normalizePaymentMethod(input?.method);
   const notes = String(input?.notes ?? "");
+  const idempotencyKey = normalizePaymentIdempotencyKey(input?.idempotency_key);
+  const payloadHash = idempotencyKey
+    ? await sha256Hex(
+        JSON.stringify({
+          invoice_id: invoiceId,
+          amount_cents: amount,
+          method,
+          notes,
+          paid_at: input?.paid_at ?? null,
+        }),
+      )
+    : null;
+
+  if (idempotencyKey && payloadHash) {
+    const prior = await findIdempotentPayment(
+      db,
+      companyId,
+      "invoice.payment",
+      idempotencyKey,
+      payloadHash,
+      formatInvoicePayment,
+    );
+    if (prior) return prior;
+  }
 
   const invoiceRow = await db
     .prepare("SELECT * FROM invoices WHERE id = ? AND company_id = ?")
@@ -1815,29 +1956,52 @@ async function addInvoicePayment(
   const paidCents = invoice.paid_cents + amount;
   const paymentStatus = paidCents >= invoice.total_cents ? "paid" : "partial";
 
-  const updateRes = await db
-    .prepare(
-      `UPDATE invoices
-       SET paid_cents = ?, payment_status = ?, updated_at = CURRENT_TIMESTAMP
-       WHERE id = ? AND company_id = ? AND status = 'issued' AND paid_cents = ?`,
-    )
-    .bind(paidCents, paymentStatus, invoice.id, companyId, invoice.paid_cents)
-    .run();
-  if (Number(updateRes.meta.changes ?? 0) !== 1) {
-    throw new HttpError("El estado o saldo cobrado de la factura cambió concurrentemente", 409);
-  }
-
-  const batchRes = await db.batch([
+  const statements: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `UPDATE invoices
+         SET paid_cents = ?, payment_status = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ? AND company_id = ? AND status = 'issued' AND paid_cents = ? AND paid_cents + ? <= total_cents`,
+      )
+      .bind(paidCents, paymentStatus, invoice.id, companyId, invoice.paid_cents, amount),
     db
       .prepare(
         `INSERT INTO invoice_payments (invoice_id, company_id, amount_cents, paid_at, method, notes, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         SELECT ?, ?, ?, ?, ?, ?, ?
+         WHERE changes() = 1`,
       )
       .bind(invoice.id, companyId, amount, paidAt, method, notes, userId),
+  ];
+
+  if (idempotencyKey && payloadHash) {
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO idempotency_keys (company_id, operation, key, payload_hash, response_json)
+           SELECT company_id, 'invoice.payment', ?, ?,
+             json_object(
+               'id', id,
+               'invoice_id', invoice_id,
+               'company_id', company_id,
+               'amount_cents', amount_cents,
+               'paid_at', paid_at,
+               'method', method,
+               'notes', notes,
+               'created_by', created_by
+             )
+           FROM invoice_payments
+           WHERE id = last_insert_rowid() AND company_id = ? AND changes() = 1`,
+        )
+        .bind(idempotencyKey, payloadHash, companyId),
+    );
+  }
+
+  statements.push(
     db
       .prepare(
         `INSERT INTO cash_movements (company_id, project_id, kind, amount_cents, category, description, sale_id, occurred_at)
-         VALUES (?, ?, 'income', ?, 'cobro_factura', ?, ?, ?)`,
+         SELECT ?, ?, 'income', ?, 'cobro_factura', ?, ?, ?
+         WHERE changes() = 1`,
       )
       .bind(
         companyId,
@@ -1847,9 +2011,42 @@ async function addInvoicePayment(
         invoice.sale_id,
         paidAt,
       ),
-  ]);
+  );
 
-  const paymentId = Number(batchRes[0]?.meta?.last_row_id ?? 0);
+  let batchRes;
+  try {
+    batchRes = await db.batch(statements);
+  } catch (err) {
+    if (idempotencyKey && payloadHash && isUniqueConstraintError(err)) {
+      const prior = await findIdempotentPayment(
+        db,
+        companyId,
+        "invoice.payment",
+        idempotencyKey,
+        payloadHash,
+        formatInvoicePayment,
+      );
+      if (prior) return prior;
+    }
+    throw err;
+  }
+
+  if (Number(batchRes[0]?.meta?.changes ?? 0) !== 1) {
+    if (idempotencyKey && payloadHash) {
+      const prior = await findIdempotentPayment(
+        db,
+        companyId,
+        "invoice.payment",
+        idempotencyKey,
+        payloadHash,
+        formatInvoicePayment,
+      );
+      if (prior) return prior;
+    }
+    throw new HttpError("El estado o saldo cobrado de la factura cambió concurrentemente", 409);
+  }
+
+  const paymentId = Number(batchRes[1]?.meta?.last_row_id ?? 0);
   const paymentRow = await db
     .prepare("SELECT * FROM invoice_payments WHERE id = ? AND company_id = ?")
     .bind(paymentId, companyId)

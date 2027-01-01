@@ -449,6 +449,7 @@ export type InvoicePaymentInput = {
   paid_at?: string | null;
   method?: InvoicePayment["method"];
   notes?: string;
+  idempotency_key?: string | null;
 };
 
 export type BudgetStatus = "draft" | "sent" | "accepted" | "rejected" | "expired" | "invoiced" | "cancelled";
@@ -567,6 +568,7 @@ export type ExpensePaymentInput = {
   paid_at?: string | null;
   method?: InvoicePayment["method"];
   notes?: string;
+  idempotency_key?: string | null;
 };
 
 export type VatBucket = {

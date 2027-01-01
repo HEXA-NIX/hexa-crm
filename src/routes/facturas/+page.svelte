@@ -2,7 +2,8 @@
   import { onMount } from "svelte";
   import QRCode from "qrcode";
   import { api } from "$lib/api/client";
-  import type { Customer, Invoice, Product, Sale, VerifactuRecord, WorkProject } from "$lib/types";
+  import type { Customer, Invoice, InvoicePayment, Product, Sale, VerifactuRecord, WorkProject } from "$lib/types";
+  import { createPaymentOperationKey, submitInvoicePaymentWithRecovery } from "$lib/invoicing/payment-recovery";
   import { formatEUR } from "$lib/money";
   import Card from "$lib/components/Card.svelte";
   import Button from "$lib/components/Button.svelte";
@@ -39,6 +40,10 @@
   let paymentMethod = $state<"cash" | "bank_transfer" | "card" | "other">("bank_transfer");
   let paying = $state(false);
   let paymentError = $state("");
+  let paymentUncertain = $state(false);
+  let paymentIdempotencyKey = $state("");
+  let paymentRecords = $state<InvoicePayment[]>([]);
+  let loadingPaymentRecords = $state(false);
   let invoiceSearch = $state("");
   let showInvoiceFilters = $state(false);
   let filterMenuOpen = $state(false);
@@ -318,17 +323,76 @@
     finally { issuing = null; }
   }
 
+  async function refreshSelectedInvoicePayments() {
+    if (!selectedInvoice) return;
+    const invoiceId = selectedInvoice.id;
+    loadingPaymentRecords = true;
+    try {
+      const [latestInvoices, records] = await Promise.all([
+        api.listInvoices(),
+        api.listInvoicePayments(invoiceId),
+      ]);
+      invoices = latestInvoices;
+      const refreshed = latestInvoices.find((item) => item.id === invoiceId);
+      if (refreshed) selectedInvoice = refreshed;
+      paymentRecords = records;
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "No se pudieron consultar los cobros registrados", "err");
+    } finally {
+      loadingPaymentRecords = false;
+    }
+  }
+
+  function openPaymentModal(invoice: Invoice) {
+    selectedInvoice = invoice;
+    paymentAmount = String(Math.max(0, invoice.total_cents - invoice.paid_cents) / 100);
+    paymentError = "";
+    paymentUncertain = false;
+    paymentIdempotencyKey = createPaymentOperationKey();
+    paymentRecords = [];
+    void refreshSelectedInvoicePayments();
+  }
+
   async function addPayment() {
     if (!selectedInvoice) return;
     const amountCents = Math.round(Number(String(paymentAmount ?? "").replace(",", ".")) * 100);
     const pending = selectedInvoice.total_cents - selectedInvoice.paid_cents;
     if (!Number.isFinite(amountCents) || amountCents <= 0) { paymentError = "Introduce un importe válido mayor que cero."; return; }
     if (amountCents > pending) { paymentError = `El cobro no puede superar el pendiente (${formatEUR(pending)}).`; return; }
+    if (!paymentIdempotencyKey) paymentIdempotencyKey = createPaymentOperationKey();
     paying = true;
     paymentError = "";
-    try { await api.addInvoicePayment({ invoice_id: selectedInvoice.id, amount_cents: amountCents, method: paymentMethod }); showToast("Cobro registrado"); paymentAmount = ""; selectedInvoice = null; await load(); }
-    catch (error) { paymentError = error instanceof Error ? error.message : "No se pudo registrar el cobro"; showToast(paymentError, "err"); }
-    finally { paying = false; }
+    paymentUncertain = false;
+    try {
+      const result = await submitInvoicePaymentWithRecovery({
+        invoice: selectedInvoice,
+        amountCents,
+        method: paymentMethod,
+        idempotencyKey: paymentIdempotencyKey,
+        addInvoicePayment: (input) => api.addInvoicePayment(input),
+      });
+      if (result.status === "confirmed") {
+        paymentIdempotencyKey = result.nextIdempotencyKey;
+        showToast("Cobro registrado");
+        paymentAmount = "";
+        selectedInvoice = null;
+        paymentRecords = [];
+        await load();
+        return;
+      }
+      if (result.status === "rejected") {
+        paymentIdempotencyKey = result.nextIdempotencyKey;
+        paymentError = result.message;
+        showToast(paymentError, "err");
+        return;
+      }
+      paymentUncertain = true;
+      paymentIdempotencyKey = result.idempotencyKey;
+      paymentError = result.message;
+      showToast("No se ha podido confirmar el cobro", "err");
+    } finally {
+      paying = false;
+    }
   }
 
   async function rectify(invoice: Invoice) {
@@ -418,12 +482,12 @@
 
   {#if availableSales.length > 0}<Card lift={false} class="mb-5 p-4"><h3 class="mb-3 font-semibold">Ventas pendientes de facturar</h3><div class="space-y-2">{#each availableSales as sale}<div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-white/10 px-3 py-3"><div><strong>{sale.number}</strong><span class="ml-2 text-sm text-slate-400">{sale.customer_name || "Cliente contado"} · {formatEUR(sale.total_cents)}</span></div><Button class="text-xs" disabled={issuing === sale.id} onclick={() => issue(sale)}>{issuing === sale.id ? "Emitiendo…" : sale.customer_id ? "Emitir factura" : "Emitir simplificada"}</Button></div>{/each}</div></Card>{/if}
 
-  {#if loading}<div class="skeleton h-48"></div>{:else if filteredInvoices.length === 0}<Card lift={false} class="p-10 text-center"><p class="text-sm text-[var(--color-muted)]">{invoices.length === 0 ? "Todavía no hay facturas emitidas." : "No hay facturas que coincidan con los filtros."}</p></Card>{:else}<Card lift={false} class="invoice-table-card overflow-hidden p-0"><div class="overflow-x-auto"><table class="invoice-table w-full min-w-[1280px] text-left text-sm"><thead><tr><SortableHeader label="Fecha" active={invoiceSortKey === "date"} direction={invoiceSortDirection} onclick={() => sortInvoices("date")} /><SortableHeader label="Nº factura" active={invoiceSortKey === "number"} direction={invoiceSortDirection} onclick={() => sortInvoices("number")} /><SortableHeader label="Fecha operación" active={invoiceSortKey === "operation_date"} direction={invoiceSortDirection} onclick={() => sortInvoices("operation_date")} /><th>Vencimiento</th><SortableHeader label="Cliente" active={invoiceSortKey === "customer"} direction={invoiceSortDirection} onclick={() => sortInvoices("customer")} /><th>Descripción</th><th>Etiquetas</th><SortableHeader label="Subtotal" align="right" active={invoiceSortKey === "base"} direction={invoiceSortDirection} onclick={() => sortInvoices("base")} /><SortableHeader label="IVA" align="right" active={invoiceSortKey === "vat"} direction={invoiceSortDirection} onclick={() => sortInvoices("vat")} /><th class="text-right">Retención</th><SortableHeader label="Cobrado" align="right" active={invoiceSortKey === "paid"} direction={invoiceSortDirection} onclick={() => sortInvoices("paid")} /><SortableHeader label="Pendiente" align="right" active={invoiceSortKey === "pending"} direction={invoiceSortDirection} onclick={() => sortInvoices("pending")} /><th>Fecha de cobro</th><th class="text-right">⋮</th></tr></thead><tbody>{#each paginatedInvoices as invoice}<tr class="invoice-row-clickable" onclick={(event) => openInvoicePreview(event, invoice)}><td>{invoice.issued_at.slice(0, 10)}</td><td><p class="font-semibold">{invoice.series}{invoice.number}</p><p class="invoice-subline">{invoice.status === "draft" ? "Borrador" : invoice.kind === "simplified" ? "Simplificada" : "Factura"}</p></td><td>{invoice.operation_date}</td><td>{invoice.due_at ?? "—"}</td><td><p>{invoice.customer_name}</p>{#if invoice.customer_nif}<p class="invoice-subline">{invoice.customer_nif}</p>{/if}</td><td class="max-w-[13rem] truncate">{invoice.notes || "—"}</td><td><span class={["invoice-tag", invoice.status === "issued" && "invoice-tag-issued", invoice.status === "draft" && "invoice-tag-draft", invoice.status === "cancelled" && "invoice-tag-cancelled"]}>{invoice.status === "issued" ? "Emitida" : invoice.status === "draft" ? "Borrador" : "Anulada"}</span>{#if isOverdue(invoice)} <span class="invoice-tag invoice-tag-danger">Vencida</span>{/if}</td><td class="text-right tabular">{formatEUR(invoice.base_cents)}</td><td class="text-right tabular">{formatEUR(invoice.vat_cents)}</td><td class="text-right tabular">{formatEUR(invoice.irpf_cents)}</td><td class="text-right tabular">{formatEUR(invoice.paid_cents)}</td><td class="text-right tabular font-semibold">{formatEUR(Math.max(0, invoice.total_cents - invoice.paid_cents))}</td><td>{invoice.payment_status === "paid" ? invoice.issued_at.slice(0, 10) : "—"}</td><td class="text-right"><div class="relative inline-block"><button type="button" class="invoice-more" aria-label={`Acciones de ${invoice.series}-${invoice.number}`} aria-expanded={actionInvoiceId === invoice.id} onclick={(event) => { event.stopPropagation(); actionInvoiceId = actionInvoiceId === invoice.id ? null : invoice.id; }}>⋮</button>{#if actionInvoiceId === invoice.id}<div class="invoice-popover invoice-actions-menu"><button type="button" onclick={(event) => { event.stopPropagation(); void print(invoice); }}>Enviar / descargar</button>{#if invoice.status === "draft"}<button type="button" onclick={(event) => { event.stopPropagation(); actionInvoiceId = null; editDraft(invoice); }}><span>Editar</span></button><button type="button" class="danger" onclick={(event) => { event.stopPropagation(); actionInvoiceId = null; void cancel(invoice); }}>Eliminar</button>{:else}<button type="button" onclick={(event) => { event.stopPropagation(); actionInvoiceId = null; selectedInvoice = invoice; paymentAmount = String(Math.max(0, invoice.total_cents - invoice.paid_cents) / 100); }}>Registrar cobro</button>{#if invoice.status === "issued"}<button type="button" onclick={(event) => { event.stopPropagation(); actionInvoiceId = null; void rectify(invoice); }}>Crear rectificativa</button>{/if}{/if}</div>{/if}</div></td></tr>{/each}</tbody><tfoot><tr><td colspan="7">{displayedInvoices.length} facturas</td><td class="text-right tabular">{formatEUR(displayedInvoices.reduce((sum, invoice) => sum + invoice.base_cents, 0))}</td><td class="text-right tabular">{formatEUR(displayedInvoices.reduce((sum, invoice) => sum + invoice.vat_cents, 0))}</td><td class="text-right tabular">{formatEUR(displayedInvoices.reduce((sum, invoice) => sum + invoice.irpf_cents, 0))}</td><td class="text-right tabular">{formatEUR(displayedInvoices.reduce((sum, invoice) => sum + invoice.paid_cents, 0))}</td><td class="text-right tabular">{formatEUR(displayedInvoices.reduce((sum, invoice) => sum + Math.max(0, invoice.total_cents - invoice.paid_cents), 0))}</td><td colspan="2"></td></tr></tfoot></table></div></Card>{/if}
+  {#if loading}<div class="skeleton h-48"></div>{:else if filteredInvoices.length === 0}<Card lift={false} class="p-10 text-center"><p class="text-sm text-[var(--color-muted)]">{invoices.length === 0 ? "Todavía no hay facturas emitidas." : "No hay facturas que coincidan con los filtros."}</p></Card>{:else}<Card lift={false} class="invoice-table-card overflow-hidden p-0"><div class="overflow-x-auto"><table class="invoice-table w-full min-w-[1280px] text-left text-sm"><thead><tr><SortableHeader label="Fecha" active={invoiceSortKey === "date"} direction={invoiceSortDirection} onclick={() => sortInvoices("date")} /><SortableHeader label="Nº factura" active={invoiceSortKey === "number"} direction={invoiceSortDirection} onclick={() => sortInvoices("number")} /><SortableHeader label="Fecha operación" active={invoiceSortKey === "operation_date"} direction={invoiceSortDirection} onclick={() => sortInvoices("operation_date")} /><th>Vencimiento</th><SortableHeader label="Cliente" active={invoiceSortKey === "customer"} direction={invoiceSortDirection} onclick={() => sortInvoices("customer")} /><th>Descripción</th><th>Etiquetas</th><SortableHeader label="Subtotal" align="right" active={invoiceSortKey === "base"} direction={invoiceSortDirection} onclick={() => sortInvoices("base")} /><SortableHeader label="IVA" align="right" active={invoiceSortKey === "vat"} direction={invoiceSortDirection} onclick={() => sortInvoices("vat")} /><th class="text-right">Retención</th><SortableHeader label="Cobrado" align="right" active={invoiceSortKey === "paid"} direction={invoiceSortDirection} onclick={() => sortInvoices("paid")} /><SortableHeader label="Pendiente" align="right" active={invoiceSortKey === "pending"} direction={invoiceSortDirection} onclick={() => sortInvoices("pending")} /><th>Fecha de cobro</th><th class="text-right">⋮</th></tr></thead><tbody>{#each paginatedInvoices as invoice}<tr class="invoice-row-clickable" onclick={(event) => openInvoicePreview(event, invoice)}><td>{invoice.issued_at.slice(0, 10)}</td><td><p class="font-semibold">{invoice.series}{invoice.number}</p><p class="invoice-subline">{invoice.status === "draft" ? "Borrador" : invoice.kind === "simplified" ? "Simplificada" : "Factura"}</p></td><td>{invoice.operation_date}</td><td>{invoice.due_at ?? "—"}</td><td><p>{invoice.customer_name}</p>{#if invoice.customer_nif}<p class="invoice-subline">{invoice.customer_nif}</p>{/if}</td><td class="max-w-[13rem] truncate">{invoice.notes || "—"}</td><td><span class={["invoice-tag", invoice.status === "issued" && "invoice-tag-issued", invoice.status === "draft" && "invoice-tag-draft", invoice.status === "cancelled" && "invoice-tag-cancelled"]}>{invoice.status === "issued" ? "Emitida" : invoice.status === "draft" ? "Borrador" : "Anulada"}</span>{#if isOverdue(invoice)} <span class="invoice-tag invoice-tag-danger">Vencida</span>{/if}</td><td class="text-right tabular">{formatEUR(invoice.base_cents)}</td><td class="text-right tabular">{formatEUR(invoice.vat_cents)}</td><td class="text-right tabular">{formatEUR(invoice.irpf_cents)}</td><td class="text-right tabular">{formatEUR(invoice.paid_cents)}</td><td class="text-right tabular font-semibold">{formatEUR(Math.max(0, invoice.total_cents - invoice.paid_cents))}</td><td>{invoice.payment_status === "paid" ? invoice.issued_at.slice(0, 10) : "—"}</td><td class="text-right"><div class="relative inline-block"><button type="button" class="invoice-more" aria-label={`Acciones de ${invoice.series}-${invoice.number}`} aria-expanded={actionInvoiceId === invoice.id} onclick={(event) => { event.stopPropagation(); actionInvoiceId = actionInvoiceId === invoice.id ? null : invoice.id; }}>⋮</button>{#if actionInvoiceId === invoice.id}<div class="invoice-popover invoice-actions-menu"><button type="button" onclick={(event) => { event.stopPropagation(); void print(invoice); }}>Enviar / descargar</button>{#if invoice.status === "draft"}<button type="button" onclick={(event) => { event.stopPropagation(); actionInvoiceId = null; editDraft(invoice); }}><span>Editar</span></button><button type="button" class="danger" onclick={(event) => { event.stopPropagation(); actionInvoiceId = null; void cancel(invoice); }}>Eliminar</button>{:else}<button type="button" onclick={(event) => { event.stopPropagation(); actionInvoiceId = null; openPaymentModal(invoice); }}>Registrar cobro</button>{#if invoice.status === "issued"}<button type="button" onclick={(event) => { event.stopPropagation(); actionInvoiceId = null; void rectify(invoice); }}>Crear rectificativa</button>{/if}{/if}</div>{/if}</div></td></tr>{/each}</tbody><tfoot><tr><td colspan="7">{displayedInvoices.length} facturas</td><td class="text-right tabular">{formatEUR(displayedInvoices.reduce((sum, invoice) => sum + invoice.base_cents, 0))}</td><td class="text-right tabular">{formatEUR(displayedInvoices.reduce((sum, invoice) => sum + invoice.vat_cents, 0))}</td><td class="text-right tabular">{formatEUR(displayedInvoices.reduce((sum, invoice) => sum + invoice.irpf_cents, 0))}</td><td class="text-right tabular">{formatEUR(displayedInvoices.reduce((sum, invoice) => sum + invoice.paid_cents, 0))}</td><td class="text-right tabular">{formatEUR(displayedInvoices.reduce((sum, invoice) => sum + Math.max(0, invoice.total_cents - invoice.paid_cents), 0))}</td><td colspan="2"></td></tr></tfoot></table></div></Card>{/if}
 
   <div class="invoice-pagination"><span>{displayedInvoices.length ? `${(invoicePage - 1) * invoicePageSize + 1} - ${Math.min(invoicePage * invoicePageSize, displayedInvoices.length)}` : "0"} de {displayedInvoices.length}</span><select class="invoice-page-size" aria-label="Filas por página" bind:value={invoicePageSize} onchange={() => (invoicePage = 1)}><option value={50}>50</option><option value={25}>25</option><option value={100}>100</option></select><div class="invoice-page-controls"><button type="button" aria-label="Página anterior" disabled={invoicePage === 1} onclick={() => changeInvoicePage(invoicePage - 1)}><span aria-hidden="true">‹</span></button><span class="invoice-current-page">{invoicePage}</span><button type="button" aria-label="Página siguiente" disabled={invoicePage === invoicePageCount} onclick={() => changeInvoicePage(invoicePage + 1)}><span aria-hidden="true">›</span></button></div></div>
 
-  <Modal open={!!selectedInvoice} title={selectedInvoice ? `Registrar cobro · ${selectedInvoice.series}-${selectedInvoice.number}` : "Registrar cobro"} size="sm" onclose={() => { selectedInvoice = null; paymentError = ""; }}>
-    {#if selectedInvoice}<div class="space-y-4"><div class="rounded-xl border border-emerald-400/20 bg-emerald-400/[0.06] p-3"><p class="text-sm text-slate-400">Pendiente de cobro</p><p class="mt-1 text-2xl font-semibold text-emerald-200">{formatEUR(selectedInvoice.total_cents - selectedInvoice.paid_cents)}</p></div><label class="block text-sm"><span class="mb-1 block text-slate-400">Importe (€)</span><MoneyInput bind:value={paymentAmount} ariaLabel="Importe (€)" /></label><label class="block text-sm"><span class="mb-1 block text-slate-400">Método</span><select class="field w-full" bind:value={paymentMethod}><option value="bank_transfer">Transferencia</option><option value="card">Tarjeta</option><option value="cash">Efectivo</option><option value="other">Otro</option></select></label>{#if paymentError}<p class="rounded-lg border border-rose-400/25 bg-rose-500/10 px-3 py-2 text-sm text-rose-200" role="alert">{paymentError}</p>{/if}<div class="flex justify-end gap-2"><Button variant="ghost" onclick={() => (selectedInvoice = null)}>Cancelar</Button><Button disabled={paying} onclick={addPayment}>{paying ? "Guardando…" : "Guardar cobro"}</Button></div></div>{/if}
+  <Modal open={!!selectedInvoice} title={selectedInvoice ? `Registrar cobro · ${selectedInvoice.series}-${selectedInvoice.number}` : "Registrar cobro"} size="sm" onclose={() => { selectedInvoice = null; paymentError = ""; paymentUncertain = false; paymentIdempotencyKey = ""; paymentRecords = []; }}>
+    {#if selectedInvoice}<div class="space-y-4"><div class="flex items-start justify-between gap-3 rounded-xl border border-emerald-400/20 bg-emerald-400/[0.06] p-3"><div><p class="text-sm text-slate-400">Pendiente de cobro</p><p class="mt-1 text-2xl font-semibold text-emerald-200">{formatEUR(Math.max(0, selectedInvoice.total_cents - selectedInvoice.paid_cents))}</p></div><Button variant="ghost" class="text-xs" disabled={loadingPaymentRecords} onclick={refreshSelectedInvoicePayments}>{loadingPaymentRecords ? "Consultando…" : "Consultar saldo y cobros"}</Button></div>{#if paymentRecords.length > 0}<div class="rounded-xl border border-white/10 bg-black/15 p-3 text-xs"><p class="mb-2 font-semibold text-slate-300">Cobros registrados ({paymentRecords.length})</p><ul class="space-y-1 text-slate-300">{#each paymentRecords as rec}<li class="flex items-center justify-between gap-2"><span>#{rec.id} · {rec.paid_at.slice(0, 10)} · {rec.method}</span><strong class="tabular">{formatEUR(rec.amount_cents)}</strong></li>{/each}</ul></div>{/if}<label class="block text-sm"><span class="mb-1 block text-slate-400">Importe (€)</span><MoneyInput bind:value={paymentAmount} ariaLabel="Importe (€)" /></label><label class="block text-sm"><span class="mb-1 block text-slate-400">Método</span><select class="field w-full" bind:value={paymentMethod}><option value="bank_transfer">Transferencia</option><option value="card">Tarjeta</option><option value="cash">Efectivo</option><option value="other">Otro</option></select></label>{#if paymentError}<div class="rounded-lg border px-3 py-2 text-sm {paymentUncertain ? 'border-amber-400/30 bg-amber-500/10 text-amber-100' : 'border-rose-400/25 bg-rose-500/10 text-rose-200'}" role="alert"><p>{paymentError}</p>{#if paymentUncertain}<div class="mt-2 flex flex-wrap gap-2"><Button variant="secondary" class="text-xs" disabled={loadingPaymentRecords} onclick={refreshSelectedInvoicePayments}>Consultar saldo y cobros</Button><Button variant="ghost" class="text-xs" onclick={() => { paymentUncertain = false; paymentError = ""; paymentIdempotencyKey = createPaymentOperationKey(); }}>Nueva operación</Button></div>{/if}</div>{/if}<div class="flex justify-end gap-2"><Button variant="ghost" onclick={() => { selectedInvoice = null; paymentError = ""; paymentUncertain = false; paymentIdempotencyKey = ""; paymentRecords = []; }}>Cancelar</Button><Button disabled={paying} onclick={addPayment}>{paying ? "Guardando…" : paymentUncertain ? "Reintentar misma operación" : "Guardar cobro"}</Button></div></div>{/if}
   </Modal>
 </section>
 
@@ -541,7 +605,7 @@
 
 <Modal open={previewOpen} title={previewInvoice ? `Vista previa · ${previewInvoice.series}-${previewInvoice.number}` : "Vista previa de factura"} size="xl" onclose={() => (previewOpen = false)}>
   {#if previewInvoice}
-    <div class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-400/20 bg-emerald-400/[0.06] px-4 py-3"><div><p class="font-semibold text-emerald-200">Factura emitida correctamente</p><p class="text-xs text-slate-400">Revísala antes de imprimirla o guardarla como PDF.</p></div><div class="flex flex-wrap gap-2"><Button variant="ghost" onclick={() => previewInvoice && rectify(previewInvoice)}>Crear rectificativa</Button><Button variant="secondary" onclick={() => { if (previewInvoice) { selectedInvoice = previewInvoice; paymentAmount = String(Math.max(0, previewInvoice.total_cents - previewInvoice.paid_cents) / 100); } }}>Registrar cobro</Button><Button variant="primary" onclick={() => previewInvoice && print(previewInvoice)}>Imprimir / guardar PDF</Button></div></div>
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-400/20 bg-emerald-400/[0.06] px-4 py-3"><div><p class="font-semibold text-emerald-200">Factura emitida correctamente</p><p class="text-xs text-slate-400">Revísala antes de imprimirla o guardarla como PDF.</p></div><div class="flex flex-wrap gap-2"><Button variant="ghost" onclick={() => previewInvoice && rectify(previewInvoice)}>Crear rectificativa</Button><Button variant="secondary" onclick={() => { if (previewInvoice) { openPaymentModal(previewInvoice); } }}>Registrar cobro</Button><Button variant="primary" onclick={() => previewInvoice && print(previewInvoice)}>Imprimir / guardar PDF</Button></div></div>
     <CommercialDocument
       company={$activeCompany}
       documentType={previewInvoice.kind === "simplified" ? "Factura simplificada" : previewInvoice.kind === "rectifying" ? "Factura rectificativa" : "Factura"}

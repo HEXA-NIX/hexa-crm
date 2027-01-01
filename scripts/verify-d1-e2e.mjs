@@ -667,6 +667,34 @@ try {
   if (converted.status !== 200 || !converted.json?.invoice?.id) {
     throw new Error(`convert_budget_to_invoice failed: ${converted.status} ${converted.text}`);
   }
+  const invId = converted.json.invoice.id;
+  const invTotal = Number(converted.json.invoice.total_cents ?? 0);
+  const invHalf = Math.floor(invTotal / 2);
+  const invRest = invTotal - invHalf;
+  const invPay1 = await rpc("add_invoice_payment", {
+    input: { invoice_id: invId, amount_cents: invHalf, method: "bank_transfer", idempotency_key: "d1-e2e-inv-pay-1" },
+  });
+  if (invPay1.status !== 200 || !invPay1.json?.id) {
+    throw new Error(`add_invoice_payment(1) failed: ${invPay1.status} ${invPay1.text}`);
+  }
+  const invPay1Replay = await rpc("add_invoice_payment", {
+    input: { invoice_id: invId, amount_cents: invHalf, method: "bank_transfer", idempotency_key: "d1-e2e-inv-pay-1" },
+  });
+  if (invPay1Replay.status !== 200 || invPay1Replay.json?.id !== invPay1.json.id) {
+    throw new Error(`add_invoice_payment idempotent replay failed: ${invPay1Replay.status} ${invPay1Replay.text}`);
+  }
+  const [invConc1, invConc2] = await Promise.all([
+    rpc("add_invoice_payment", { input: { invoice_id: invId, amount_cents: invRest, method: "card" } }),
+    rpc("add_invoice_payment", { input: { invoice_id: invId, amount_cents: invRest, method: "card" } }),
+  ]);
+  const invConcStatuses = [invConc1.status, invConc2.status].sort((a, b) => a - b);
+  if (invConcStatuses[0] !== 200 || invConcStatuses[1] !== 409) {
+    throw new Error(`Concurrent invoice payment expected [200,409], got ${invConcStatuses.join(",")}`);
+  }
+  const invPays = await rpc("list_invoice_payments", { invoice_id: invId });
+  if (invPays.status !== 200 || !Array.isArray(invPays.json) || invPays.json.length !== 2) {
+    throw new Error(`Expected 2 invoice_payments after replay + concurrency, got ${invPays.status} ${invPays.text}`);
+  }
   const vfVerify = await rpc("verify_verifactu_chain");
   if (vfVerify.status !== 200 || vfVerify.json?.ok !== true) {
     throw new Error(`verify_verifactu_chain failed: ${vfVerify.status} ${vfVerify.text}`);
