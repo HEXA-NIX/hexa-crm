@@ -18,8 +18,15 @@
   import { showToast } from "$lib/stores/ui";
   import { confirmDialog } from "$lib/stores/confirm-dialog";
   import { formatDateES } from "$lib/date";
+  import {
+    manualInvoiceLineTotals,
+    manualInvoiceTotals,
+    manualLineFromInvoiceLine,
+    manualLineFromProduct,
+    type ManualInvoiceLineDraft,
+  } from "$lib/invoicing/invoice";
 
-  type ManualLine = { product_id: string; description: string; quantity: string | number; unit_price: string | number; vat_rate: string | number };
+  type ManualLine = ManualInvoiceLineDraft;
 
   function numberValue(value: string | number | null | undefined): number {
     const normalized = String(value ?? "").replace(",", ".").trim();
@@ -255,7 +262,7 @@
   function editDraft(invoice: Invoice) {
     manualDraftId = invoice.id;
     manualForm = { kind: invoice.kind === "simplified" ? "simplified" : "complete", project_id: invoice.project_id ? String(invoice.project_id) : "", customer_id: invoice.customer_id ? String(invoice.customer_id) : "", customer_name: invoice.customer_name === "Cliente contado" ? "" : invoice.customer_name, customer_nif: invoice.customer_nif, customer_email: invoice.customer_email, operation_date: invoice.operation_date, due_at: invoice.due_at ?? "", irpf_rate: invoice.irpf_rate ? String(invoice.irpf_rate) : "", notes: invoice.notes };
-    manualLines = invoice.lines.map((line) => ({ product_id: "", description: line.description, quantity: String(line.quantity), unit_price: String(line.unit_price_cents / 100), vat_rate: String(line.vat_rate) }));
+    manualLines = invoice.lines.map(manualLineFromInvoiceLine);
     manualError = "";
     manualOpen = true;
   }
@@ -280,17 +287,21 @@
 
   function selectManualProduct(index: number, productId: string) {
     const product = products.find((item) => String(item.id) === productId);
-    manualLines = manualLines.map((line, lineIndex) => lineIndex === index && product ? { ...line, product_id: productId, description: product.name, unit_price: String(product.price_cents / 100), vat_rate: String(product.vat_rate) } : lineIndex === index ? { ...line, product_id: productId } : line);
+    manualLines = manualLines.map((line, lineIndex) => lineIndex === index && product ? manualLineFromProduct(product) : lineIndex === index ? { ...line, product_id: productId } : line);
   }
 
   function addManualLine() { manualLines = [...manualLines, { product_id: "", description: "", quantity: "1", unit_price: "", vat_rate: "21" }]; }
   function removeManualLine(index: number) { if (manualLines.length > 1) manualLines = manualLines.filter((_, lineIndex) => lineIndex !== index); }
 
-  const manualTotals = $derived(manualLines.reduce((total, line) => {
-    const base = Math.round(numberValue(line.quantity) * numberValue(line.unit_price) * 100) || 0;
-    const vat = Math.round(base * numberValue(line.vat_rate) / 100) || 0;
-    return { base: total.base + base, vat: total.vat + vat, total: total.total + base + vat };
-  }, { base: 0, vat: 0, total: 0 }));
+  const manualTotals = $derived(
+    manualInvoiceTotals(
+      manualLines.map((line) => ({
+        quantity: numberValue(line.quantity),
+        unit_price_cents: Math.round(numberValue(line.unit_price) * 100),
+        vat_rate: numberValue(line.vat_rate),
+      })),
+    ),
+  );
 
   async function saveManualInvoice(status: "draft" | "issued") {
     manualSaving = true;
@@ -520,7 +531,7 @@
       <label class="text-sm"><span class="mb-1 block text-slate-400">Email</span><input type="email" class="field w-full" bind:value={manualForm.customer_email} /></label>
       <div class="flex items-end"><Button variant="secondary" class="w-full text-xs" disabled={creatingCustomer || !manualForm.customer_name.trim()} onclick={createManualCustomer}>{creatingCustomer ? "Guardando…" : manualForm.customer_id ? "Actualizar cliente" : "+ Añadir cliente"}</Button></div>
     </div>
-    <div class="rounded-2xl border border-white/10 bg-white/[0.02] p-4"><div class="mb-3 flex flex-wrap items-center justify-between gap-2"><div><h3 class="font-semibold">Conceptos de la factura</h3><p class="text-xs text-slate-400">Añade productos del catálogo o escribe un servicio personalizado. El total se calcula automáticamente.</p></div><Button variant="secondary" class="text-xs" onclick={addManualLine}>+ Añadir línea</Button></div><div class="hidden gap-2 px-1 pb-2 text-[11px] uppercase tracking-wide text-slate-500 lg:grid lg:grid-cols-[13rem_minmax(0,1fr)_5rem_7rem_6rem_6rem_auto]"><span>Producto / servicio</span><span>Descripción</span><span>Cant.</span><span>Precio (€)</span><span>IVA</span><span>Importe</span><span></span></div><div class="space-y-3">{#each manualLines as line, index}<div class="rounded-xl border border-white/10 bg-black/10 p-3"><div class="grid items-end gap-2 lg:grid-cols-[13rem_minmax(0,1fr)_5rem_7rem_6rem_6rem_auto]"><label class="text-sm"><span class="mb-1 block text-slate-400 lg:hidden">Producto / servicio</span><select class="field w-full" value={line.product_id} onchange={(event) => selectManualProduct(index, event.currentTarget.value)}><option value="">Personalizado</option>{#each products as product}<option value={product.id}>{product.name}</option>{/each}</select></label><label class="text-sm"><span class="mb-1 block text-slate-400 lg:hidden">Descripción</span><input class="field w-full" placeholder="Descripción del concepto" bind:value={line.description} /></label><label class="text-sm"><span class="mb-1 block text-slate-400 lg:hidden">Cantidad</span><input type="number" min="0.01" step="0.01" class="field w-full" bind:value={line.quantity} /></label><label class="text-sm"><span class="mb-1 block text-slate-400 lg:hidden">Precio (€)</span><MoneyInput bind:value={line.unit_price} ariaLabel="Precio (€)" /></label><label class="text-sm"><span class="mb-1 block text-slate-400 lg:hidden">IVA</span><select class="field w-full" bind:value={line.vat_rate}><option value="21">21%</option><option value="10">10%</option><option value="4">4%</option><option value="0">0%</option></select></label><div class="text-right text-sm font-semibold tabular"><span class="mb-1 block text-slate-400 lg:hidden">Importe</span>{formatEUR((Math.round(numberValue(line.quantity) * numberValue(line.unit_price) * 100) || 0) + Math.round((Math.round(numberValue(line.quantity) * numberValue(line.unit_price) * 100) || 0) * numberValue(line.vat_rate) / 100))}</div><Button variant="ghost" class="text-xs" disabled={manualLines.length === 1} onclick={() => removeManualLine(index)}>Quitar</Button></div></div>{/each}</div><div class="mt-4 flex flex-wrap justify-end gap-x-6 gap-y-1 border-t border-white/10 pt-3 text-sm"><span>Base: <strong>{formatEUR(manualTotals.base)}</strong></span><span>IVA: <strong>{formatEUR(manualTotals.vat)}</strong></span><span class="text-base">Total: <strong>{formatEUR(manualTotals.total)}</strong></span></div></div>
+    <div class="rounded-2xl border border-white/10 bg-white/[0.02] p-4"><div class="mb-3 flex flex-wrap items-center justify-between gap-2"><div><h3 class="font-semibold">Conceptos de la factura</h3><p class="text-xs text-slate-400">Añade productos del catálogo o escribe un servicio personalizado. El total se calcula automáticamente.</p></div><Button variant="secondary" class="text-xs" onclick={addManualLine}>+ Añadir línea</Button></div><div class="hidden gap-2 px-1 pb-2 text-[11px] uppercase tracking-wide text-slate-500 lg:grid lg:grid-cols-[13rem_minmax(0,1fr)_5rem_7rem_6rem_6rem_auto]"><span>Producto / servicio</span><span>Descripción</span><span>Cant.</span><span>Precio (€)</span><span>IVA</span><span>Importe</span><span></span></div><div class="space-y-3">{#each manualLines as line, index}<div class="rounded-xl border border-white/10 bg-black/10 p-3"><div class="grid items-end gap-2 lg:grid-cols-[13rem_minmax(0,1fr)_5rem_7rem_6rem_6rem_auto]"><label class="text-sm"><span class="mb-1 block text-slate-400 lg:hidden">Producto / servicio</span><select class="field w-full" value={line.product_id} onchange={(event) => selectManualProduct(index, event.currentTarget.value)}><option value="">Personalizado</option>{#each products as product}<option value={product.id}>{product.name}</option>{/each}</select></label><label class="text-sm"><span class="mb-1 block text-slate-400 lg:hidden">Descripción</span><input class="field w-full" placeholder="Descripción del concepto" bind:value={line.description} /></label><label class="text-sm"><span class="mb-1 block text-slate-400 lg:hidden">Cantidad</span><input type="number" min="0.01" step="0.01" class="field w-full" bind:value={line.quantity} /></label><label class="text-sm"><span class="mb-1 block text-slate-400 lg:hidden">Precio (€)</span><MoneyInput bind:value={line.unit_price} ariaLabel="Precio (€)" /></label><label class="text-sm"><span class="mb-1 block text-slate-400 lg:hidden">IVA</span><select class="field w-full" bind:value={line.vat_rate}><option value="21">21%</option><option value="10">10%</option><option value="4">4%</option><option value="0">0%</option></select></label><div class="text-right text-sm font-semibold tabular"><span class="mb-1 block text-slate-400 lg:hidden">Importe</span>{formatEUR(manualInvoiceLineTotals({ quantity: numberValue(line.quantity), unit_price_cents: Math.round(numberValue(line.unit_price) * 100), vat_rate: numberValue(line.vat_rate) }).total_cents)}</div><Button variant="ghost" class="text-xs" disabled={manualLines.length === 1} onclick={() => removeManualLine(index)}>Quitar</Button></div></div>{/each}</div><div class="mt-4 flex flex-wrap justify-end gap-x-6 gap-y-1 border-t border-white/10 pt-3 text-sm"><span>Base: <strong>{formatEUR(manualTotals.base)}</strong></span><span>IVA: <strong>{formatEUR(manualTotals.vat)}</strong></span><span class="text-base">Total: <strong>{formatEUR(manualTotals.total)}</strong></span></div></div>
     <div class="grid gap-3 sm:grid-cols-3"><label class="text-sm"><span class="mb-1 block text-slate-400">IRPF %</span><input type="number" min="0" max="100" step="0.01" class="field w-full" bind:value={manualForm.irpf_rate} /></label><label class="text-sm sm:col-span-2"><span class="mb-1 block text-slate-400">Notas</span><input class="field w-full" placeholder="Condiciones de pago, referencia…" bind:value={manualForm.notes} /></label></div>
     {#if manualError}<p class="rounded-xl border border-rose-400/25 bg-rose-500/10 px-4 py-3 text-sm text-rose-200" role="alert">{manualError}</p>{/if}
     <div class="flex flex-wrap justify-end gap-2"><Button variant="ghost" onclick={() => (manualOpen = false)}>Cancelar</Button><Button variant="secondary" disabled={manualSaving} onclick={() => saveManualInvoice("draft")}>{manualSaving ? "Guardando…" : "Guardar borrador"}</Button><Button variant="primary" disabled={manualSaving} onclick={() => saveManualInvoice("issued")}>{manualSaving ? "Guardando…" : "Emitir factura"}</Button></div>

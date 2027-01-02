@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { browserApi, __resetBrowserStoreForTests } from "./browser-store";
+import { manualLineFromInvoiceLine, manualLineFromProduct } from "../invoicing/invoice";
 
 describe("ciclo de facturas emitidas", () => {
   beforeEach(() => __resetBrowserStoreForTests());
@@ -46,5 +47,54 @@ describe("ciclo de facturas emitidas", () => {
     await browserApi.upsert_fiscal_profile({ invoice_series: "S" }, token);
     const invoice = browserApi.issue_invoice({ kind: "simplified", lines: [{ description: "Servicio", quantity: 1, unit_price_cents: 500, vat_rate: 21 }] }, token);
     expect(invoice.series).toBe("S");
+  });
+
+  it("desglosa el PVP del catálogo al crear borrador y conserva la base al reabrir y emitir", async () => {
+    const { token } = await browserApi.login("admin", "1234");
+    const product = browserApi.upsert_product({
+      sku: "CAT-121",
+      name: "Producto PVP 121",
+      price_cents: 12100,
+      cost_cents: 5000,
+      stock: 10,
+      min_stock: 1,
+      vat_rate: 21,
+      active: true,
+    }, token);
+    const catalogLine = manualLineFromProduct(product);
+    const draft = browserApi.issue_invoice({
+      status: "draft",
+      kind: "simplified",
+      lines: [
+        {
+          description: catalogLine.description,
+          quantity: Number(catalogLine.quantity),
+          unit_price_cents: Math.round(Number(catalogLine.unit_price) * 100),
+          vat_rate: 21,
+        },
+      ],
+    }, token);
+    expect(draft.base_cents).toBe(10000);
+    expect(draft.vat_cents).toBe(2100);
+    expect(draft.total_cents).toBe(12100);
+
+    const reopened = manualLineFromInvoiceLine(draft.lines[0]);
+    const issued = browserApi.issue_invoice({
+      draft_id: draft.id,
+      status: "issued",
+      kind: "simplified",
+      lines: [
+        {
+          description: reopened.description,
+          quantity: Number(reopened.quantity),
+          unit_price_cents: Math.round(Number(reopened.unit_price) * 100),
+          vat_rate: 21,
+        },
+        { description: "Línea personalizada base", quantity: 1, unit_price_cents: 10000, vat_rate: 21 },
+      ],
+    }, token);
+    expect(issued.base_cents).toBe(20000);
+    expect(issued.vat_cents).toBe(4200);
+    expect(issued.total_cents).toBe(24200);
   });
 });
