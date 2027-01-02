@@ -2,6 +2,8 @@ import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { describe, expect, it } from "vitest";
+import type { VatRate } from "../vat";
+import { manualLineFromInvoiceLine, manualLineFromProduct } from "../invoicing/invoice";
 import worker, {
   type D1Database,
   type D1ExecResult,
@@ -1518,5 +1520,87 @@ describe("Cloudflare Worker Gate 2 Challenger — Shard 1 (Auth/Tenants, Sales/C
       .prepare("SELECT display_name FROM users WHERE id = ?")
       .get(client.user.id) as Row;
     expect(userRow.display_name).toBe("Atom Edit");
+  });
+
+  it("desglosa PVP de catálogo en D1 para factura manual y conserva base al reabrir borrador (#119)", async () => {
+    const db = new SqliteD1Database();
+    const env = makeEnv(db);
+    const token = await loginAs(env, "admin", "1234");
+
+    const prod = await rpcJson<{ id: number; name: string; price_cents: number; vat_rate: VatRate }>(
+      env,
+      "upsert_product",
+      {
+        input: {
+          sku: "CAT-D1-121",
+          name: "Producto PVP 121 D1",
+          stock: 5,
+          min_stock: 1,
+          cost_cents: 5000,
+          price_cents: 12100,
+          vat_rate: 21,
+          publication_status: "published",
+          sales_policy: "own_stock",
+          active: true,
+        },
+      },
+      token,
+    );
+
+    const catalogLine = manualLineFromProduct(prod);
+    const draft = await rpcJson<{
+      id: number;
+      base_cents: number;
+      vat_cents: number;
+      total_cents: number;
+      lines: Array<{ description: string; quantity: number; unit_price_cents: number; vat_rate: VatRate }>;
+    }>(
+      env,
+      "issue_invoice",
+      {
+        input: {
+          status: "draft",
+          kind: "simplified",
+          lines: [
+            {
+              description: catalogLine.description,
+              quantity: Number(catalogLine.quantity),
+              unit_price_cents: Math.round(Number(catalogLine.unit_price) * 100),
+              vat_rate: 21,
+            },
+          ],
+        },
+      },
+      token,
+    );
+    expect(draft.base_cents).toBe(10000);
+    expect(draft.vat_cents).toBe(2100);
+    expect(draft.total_cents).toBe(12100);
+
+    const reopened = manualLineFromInvoiceLine(draft.lines[0]);
+    const issued = await rpcJson<{ base_cents: number; vat_cents: number; total_cents: number }>(
+      env,
+      "issue_invoice",
+      {
+        input: {
+          draft_id: draft.id,
+          status: "issued",
+          kind: "simplified",
+          lines: [
+            {
+              description: reopened.description,
+              quantity: Number(reopened.quantity),
+              unit_price_cents: Math.round(Number(reopened.unit_price) * 100),
+              vat_rate: 21,
+            },
+            { description: "Servicio personalizado", quantity: 1, unit_price_cents: 10000, vat_rate: 21 },
+          ],
+        },
+      },
+      token,
+    );
+    expect(issued.base_cents).toBe(20000);
+    expect(issued.vat_cents).toBe(4200);
+    expect(issued.total_cents).toBe(24200);
   });
 });

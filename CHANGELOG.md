@@ -25,6 +25,7 @@ y este proyecto usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ### Fixed
 
+- **Desglose de IVA al seleccionar productos de catálogo en Facturas (#119):** extrae la base imponible sin IVA desde el PVP con `splitInclusive()` (`productBaseUnitCents`, `manualLineFromProduct`, `manualLineFromInvoiceLine`, `manualInvoiceLineTotals` y `manualInvoiceTotals` en `src/lib/invoicing/invoice.ts` y `src/routes/facturas/+page.svelte`) para evitar doble imposición al emitir facturas manuales con productos del catálogo, preservando la semántica sin IVA en líneas personalizadas y al reabrir borradores.
 - **Endurecimiento post-revisión Gate 2 (Cloudflare Worker + Node SSR/RPC):** añade validación CSRF same-origin (`Origin` / `Sec-Fetch-Site`) en las mutaciones con cookie `/api/storage/google-drive/*` del Worker, unifica el chequeo de pausa pública `OPENAI_OAUTH_PUBLIC_ENABLED` en `postgresApi.ai_chat` y `postgresApi.ollama_health` usando el origen de la petición, preserva `logo_data_url` en `login` de Cloudflare D1, propaga `request.signal` y corrige el doble cierre de `ReadableStream` en el flujo Ollama de `src/routes/api/ai/stream/+server.ts`, exige validación estricta de esquema de cursor (`invalid_cursor`) y rechaza `limit: null` (`invalid_limit`) en `workers/cloudflare/src/db.ts`, y pagina la búsqueda de usuarios de WhatsApp más allá de 100 usuarios por tenant.
 
 ### Security
